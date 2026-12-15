@@ -1,0 +1,106 @@
+--- diff-c4/DSDT-c3new.dsl	2026-12-14 17:04:40
++++ diff-c4/DSDT-c4new.dsl	2026-12-14 17:04:40
+@@ -6,9 +6,9 @@
+  *
+  * Original Table Header:
+  *     Signature        "DSDT"
+- *     Length           0x00001D72 (7538)
++ *     Length           0x00001DF6 (7670)
+  *     Revision         0x02
+- *     Checksum         0x7A
++ *     Checksum         0xD7
+  *     OEM ID           "Google"
+  *     OEM Table ID     "GOOGDSDT"
+  *     OEM Revision     0x00000001 (1)
+@@ -48,13 +48,14 @@
+ 
+     Scope (_SB)
+     {
+-        Name (POSC, Zero)
++        Name (POSC, One)
+         Name (ZBR, Zero)
+         Device (PCI0)
+         {
+             Name (_HID, EisaId ("PNP0A03") /* PCI Bus */)  // _HID: Hardware ID
+             Name (_UID, One)  // _UID: Unique ID
+-            Name (_ADR, Zero)  // _ADR: Address
++            Name (_BBN, Zero)  // _BBN: BIOS Bus Number
++            Name (_PXM, Zero)  // _PXM: Device Proximity
+             Name (CRES, ResourceTemplate ()
+             {
+                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+@@ -79,11 +80,25 @@
+                     ,, _Yxx, TypeStatic, DenseTranslation)
+                 WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
+                     0x0000,             // Granularity
+-                    0x1000,             // Range Minimum
+-                    0xFFFF,             // Range Maximum
++                    0x0000,             // Range Minimum
++                    0x0FFF,             // Range Maximum
+                     0x0000,             // Translation Offset
+-                    0xF000,             // Length
++                    0x1000,             // Length
+                     ,, _Yxx, TypeStatic, DenseTranslation)
++                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
++                    0x0000,             // Granularity
++                    0x0000,             // Range Minimum
++                    0x0000,             // Range Maximum
++                    0x0000,             // Translation Offset
++                    0x0000,             // Length
++                    ,, _Yxx, TypeStatic, DenseTranslation)
++                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
++                    0x0000,             // Granularity
++                    0xA000,             // Range Minimum
++                    0xBFFF,             // Range Maximum
++                    0x0000,             // Translation Offset
++                    0x2000,             // Length
++                    ,, , TypeStatic, DenseTranslation)
+                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, Cacheable, ReadWrite,
+                     0x00000000,         // Granularity
+                     0x00000000,         // Range Minimum
+@@ -123,7 +138,7 @@
+             Name (PBBE, 0x00FF)
+             Name (PBIS, 0x0000)
+             Name (PBIE, 0x0000)
+-            Name (PB0S, 0xC0100000)
++            Name (PB0S, 0xD0000000)
+             Name (PB0E, 0xFEBFEFFF)
+             Name (PWS0, 0x00000000)
+             Name (PWE0, 0x00000000)
+@@ -150,15 +165,15 @@
+             Name (PB1V, 0x01)
+             Name (PB1S, Buffer (0x08)
+             {
+-                 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00   // ........
++                 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00   // ........
+             })
+             Name (PB1E, Buffer (0x08)
+             {
+-                 0xFF, 0xFF, 0x0F, 0xC0, 0x00, 0x00, 0x00, 0x00   // ........
++                 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00   // ........
+             })
+             Name (PB1L, Buffer (0x08)
+             {
+-                 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00   // ........
++                 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00   // ........
+             })
+             Name (PPCI, 0x0CF8)
+             Name (VGAS, 0x000A0000)
+@@ -188,6 +203,17 @@
+                 CreateWordField (CRES, \_SB.PCI0._Yxx._LEN, CLEN)  // _LEN: Length
+                 CMIN = (PMIN + PLEN) /* \_SB_.PCI0._CRS.PLEN */
+                 CLEN = ((CMAX - CMIN) + One)
++                CreateWordField (CRES, \_SB.PCI0._Yxx._MIN, IS32)  // _MIN: Minimum Base Address
++                CreateWordField (CRES, \_SB.PCI0._Yxx._MAX, IE32)  // _MAX: Maximum Base Address
++                CreateWordField (CRES, \_SB.PCI0._Yxx._LEN, IL32)  // _LEN: Length
++                IS32 = PBIS /* \_SB_.PCI0.PBIS */
++                IE32 = PBIE /* \_SB_.PCI0.PBIE */
++                IL32 = ((PBIE - PBIS) + One)
++                If ((!ZBR && ((IS32 == Zero) && (IE32 == Zero))))
++                {
++                    IL32 = Zero
++                }
++
+                 CreateDWordField (CRES, \_SB.PCI0._Yxx._MIN, FMIN)  // _MIN: Minimum Base Address
+                 CreateDWordField (CRES, \_SB.PCI0._Yxx._MAX, FMAX)  // _MAX: Maximum Base Address
+                 CreateDWordField (CRES, \_SB.PCI0._Yxx._LEN, FLEN)  // _LEN: Length

@@ -1,0 +1,8 @@
+APIC.dsl identical
+DSDT.dsl DIFFERENT: 120 changed lines -> DSDT.diff
+FACP.dsl identical
+FACS.dsl identical
+RSDT.dsl DIFFERENT: 16 changed lines -> RSDT.diff
+SRAT.dsl identical
+SSDT.dsl identical
+WAET.dsl identical

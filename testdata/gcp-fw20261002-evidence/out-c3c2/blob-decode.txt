@@ -1,0 +1,39 @@
+table-loader: 2816 bytes, 22 entries of 128
+  ALLOCATE    etc/vanadium/acpi/rsdp       align 16 zone 2
+  ALLOCATE    etc/vanadium/acpi/tables     align 64 zone 1
+  command 2147483651: 030000806574632f76616e616469756d2f616370692f7461626c6573000000000000000000000000000000000000000000000000000000000000000017020000
+  command 2147483652: 040000806574632f76616e616469756d2f616370692f7461626c657300000000000000000000000000000000000000000000000000000000000000007b020000
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x0049 over 0x0040+7538
+  ADD_POINTER etc/vanadium/acpi/tables     @0x1e44 (8 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x1de4 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x1e4c (8 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x1de8 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x1dc9 over 0x1dc0+276
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x1ee9 over 0x1ee0+2525
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x28c9 over 0x28c0+134
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x2959 over 0x2950+40
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x2989 over 0x2980+232
+  ADD_POINTER etc/vanadium/acpi/tables     @0x2ad4 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x2ad8 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x2adc (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x2ae0 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_POINTER etc/vanadium/acpi/tables     @0x2ae4 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_CKSUM   etc/vanadium/acpi/tables     result @0x2ab9 over 0x2ab0+56
+  ADD_POINTER etc/vanadium/acpi/rsdp       @0x0010 (4 bytes) += base of etc/vanadium/acpi/tables
+  ADD_CKSUM   etc/vanadium/acpi/rsdp       result @0x0008 over 0x0000+36
+rsdp blob: b'RSD PTR ' 525344205054522000476f6f676c6500b02a000000000000000000000000000000000000
+tables blob: 10984 bytes
+  0x0000 FACS    64 bytes sha384 0e8892bbdd54b273  installed: FACS identical
+  0x0040 DSDT  7538 bytes sha384 8fac4e8ceb0789ee  installed: DSDT same length, 41 bytes differ at ['0x9', '0x1c7', '0x1cf', '0x1d7', '0x1d9', '0x1da', '0x1e1', '0x1e2', '0x1e3', '0x1e4', '0x1eb', '0x1f5']
+  0x1db2 padding/unknown 14 bytes
+  0x1dc0 FACP   276 bytes sha384 cd0e6a4742f8de43  installed: FACP same length, 12 bytes differ at ['0x9', '0x25', '0x26', '0x27', '0x28', '0x29', '0x2a', '0x2b', '0x8c', '0x8d', '0x8e', '0x8f']
+  0x1ed4 padding/unknown 12 bytes
+  0x1ee0 SSDT  2525 bytes sha384 2a4e4ab83015d149  installed: SSDT2 same length, 1 bytes differ at ['0x9']; SSDT1 length 790
+  0x28bd padding/unknown 3 bytes
+  0x28c0 APIC   134 bytes sha384 65bb364702768953  installed: APIC length 150
+  0x2946 padding/unknown 10 bytes
+  0x2950 WAET    40 bytes sha384 d09060387c51a584  installed: WAET same length, 1 bytes differ at ['0x9']
+  0x2978 padding/unknown 8 bytes
+  0x2980 SRAT   232 bytes sha384 618da1954a5ea4e4  installed: SRAT same length, 1 bytes differ at ['0x9']
+  0x2a68 padding/unknown 72 bytes
+  0x2ab0 RSDT    56 bytes sha384 cddf805494ee7331  installed: none

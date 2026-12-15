@@ -19,8 +19,8 @@ type Event struct {
 }
 
 // Boot is what dstack's boot disk puts in RTMR1 and RTMR2 on Google Cloud's TDX firmware, computed from the disk
-// image alone. Google's firmware (MRTD) and its configuration (RTMR0: the configuration volume, Secure Boot
-// variables, ACPI tables, boot variables) aren't in the image and can't be computed from it.
+// image alone. Google's firmware (MRTD) and its configuration (RTMR0: the start of the firmware image, Secure Boot
+// variables, the host's ACPI tables, boot variables) aren't in the image and can't be computed from it.
 type Boot struct {
 	GPT    string  `json:"gpt_event_sha384"`           // EV_EFI_GPT_EVENT
 	UKI    string  `json:"uki_authenticode_sha384"`    // the UKI, an EV_EFI_BOOT_SERVICES_APPLICATION

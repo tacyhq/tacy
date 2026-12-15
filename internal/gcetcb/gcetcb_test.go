@@ -118,6 +118,84 @@ func TestRecordedEndorsements(t *testing.T) {
 	}
 }
 
+// Google's TDX firmware of 2026-10-02 (testdata/8fd75eca….binarypb as Google's bucket served it on 2026-12-15; the
+// MRTD of the verifier's 2026-10-02 sets): it verifies against the compiled-in root with what the verifier's comments
+// say (SVN 2, built 2026-10-02, cl 992320891) and lists its own MRTD only. Refused: one bit changed in its signature,
+// or in the MRTD it signs; it served for the 2026-07-31 build's MRTD, or that build's served for it; checked after its
+// signer certificate expired.
+func TestEndorsement20261002(t *testing.T) {
+	const mrtd = "8fd75eca6224a7adfb22d3c65d41cd0e8ba0e5d9a67d97f084fafa9aa2c1eff61829137cfd58e7e3cdaa7602c58912c5"
+	at := time.Date(2026, 12, 15, 0, 42, 57, 0, time.UTC)
+	raw := endorsement(t, mrtd)
+	f, err := Verify(raw, at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.SVN != 2 || f.Built.UTC().Format("2006-01-02") != "2026-10-02" || f.Provenance() != "cl 992320891" ||
+		!strings.HasPrefix(f.UEFISHA384, "0ab78da00e5151d5") || f.Signer != "GCE-uefi-signer" || len(f.Measurements) != 1 ||
+		f.SignerExpiry.UTC().Format("2006-01-02") != "2031-09-01" {
+		t.Fatalf("%+v", f)
+	}
+	if m, ok := f.Lists(unhex(mrtd)); !ok || m.RAMGiB != 0 || m.EarlyAccept {
+		t.Fatalf("own MRTD %v %+v", ok, m)
+	}
+	for _, other := range []string{mrtdNov, mrtdOct} {
+		if _, ok := f.Lists(unhex(other)); ok {
+			t.Fatalf("lists %s", other[:16])
+		}
+	}
+	g := &files{t: t}
+	if f2, m2, err := Check(context.Background(), g, unhex(mrtd), at); err != nil || g.calls != 1 ||
+		!strings.Contains(f2.Describe(m2), "SVN 2, built 2026-10-02, cl 992320891") {
+		t.Fatalf("Check: %v (%d calls)", err, g.calls)
+	}
+
+	golden, sig, err := parseLaunch(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	launch := func(golden, sig []byte) []byte {
+		var b []byte
+		b = protowire.AppendTag(b, 1, protowire.BytesType)
+		b = protowire.AppendBytes(b, golden)
+		b = protowire.AppendTag(b, 2, protowire.BytesType)
+		return protowire.AppendBytes(b, sig)
+	}
+	if string(launch(golden, sig)) != string(raw) {
+		t.Fatal("re-encoding the recorded endorsement doesn't give its bytes")
+	}
+	at0 := strings.Index(string(golden), string(unhex(mrtd)))
+	if at0 < 0 {
+		t.Fatal("the signed content doesn't hold the MRTD")
+	}
+	flipAt := func(b []byte, i int) []byte {
+		c := append([]byte{}, b...)
+		c[i] ^= 1
+		return c
+	}
+	otherMRTD := flipAt(unhex(mrtd), 5)
+	for _, c := range []struct {
+		name  string
+		mrtd  []byte
+		serve []byte
+		now   time.Time
+		want  string
+	}{
+		{"one bit of the signature", unhex(mrtd), launch(golden, flipAt(sig, 10)), at, "endorsement signature"},
+		{"one bit of the signed MRTD", unhex(mrtd), launch(flipAt(golden, at0+5), sig), at, "endorsement signature"},
+		{"the MRTD with one bit changed (not endorsed)", otherMRTD, raw, at, "doesn't list MRTD 8fd75eca6225"},
+		{"served for the 2026-07-31 build", unhex(mrtdNov), raw, at, "doesn't list MRTD f21e6b48"},
+		{"the 2026-07-31 build's served for it", unhex(mrtd), endorsement(t, mrtdNov), at, "doesn't list MRTD 8fd75eca"},
+		{"after the signer certificate expired", unhex(mrtd), nil, time.Date(2031, 9, 2, 0, 0, 0, 0, time.UTC), "isn't certified by GCE-cc-tcb-root"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if _, _, err := Check(context.Background(), &files{t: t, serve: c.serve}, c.mrtd, c.now); err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("want %q: %v", c.want, err)
+			}
+		})
+	}
+}
+
 func TestCheckRefuses(t *testing.T) {
 	nov, oct := endorsement(t, mrtdNov), endorsement(t, mrtdOct)
 	golden, sig, err := parseLaunch(nov)

@@ -29,9 +29,9 @@ import (
 //
 // and release.json's "gcp": the dstack source (URL, sha256, os-image-hash), the files' sha256s, the boot
 // measurements computed from the image (the GPT, UKI and kernel events, RTMR1, RTMR2) and the boot sets a Google VM
-// of this release must match (the verifier's GCPBootMeasurements: Google's firmware MRTDs we reviewed, the minimum
-// SVN, RTMR0 per shape; RTMR1 and RTMR2 must equal what the image gives, or nothing is written), with the shape's
-// disk type and zones.
+// of this release must match (the verifier's GCPBootMeasurements, each as it is: one per shape and Google firmware
+// build, with that build's pinned MRTD, the minimum SVN and its RTMR0; RTMR1 and RTMR2 must equal what the image
+// gives, or nothing is written), with the shape's disk type and zones.
 //
 // The dstack tarball (630 MB): $TACY_DSTACK_GCP_SRC, else the user cache, else downloaded (`--gcp-fetch DIR` only
 // downloads and checks it, for release.yml and scripts/reproduce.sh to share one copy). It must hash to the pinned
@@ -49,17 +49,19 @@ type GCPRelease struct {
 	Platform GCPPlatform     `json:"platform"`
 }
 
-// GCPBootSet is one machine shape a release's VM may run on, and the measurements its quote must show.
+// GCPBootSet is one machine shape a release's VM may run on, on one Google firmware build, and the measurements its
+// quote must show. A shape has one per build the verifier pins (Google picks a VM's build, not the release), each
+// with the shape's disk type and zones.
 type GCPBootSet struct {
 	Shape          string   `json:"shape"` // Compute Engine machine type, e.g. c3-standard-4
 	Name           string   `json:"name"`  // the verifier's set name
-	MRTDs          []string `json:"mrtds"` // Google firmware builds we reviewed (and Google endorses)
+	MRTDs          []string `json:"mrtds"` // the Google firmware build pinned for this set once observed (and Google endorses)
 	MinFirmwareSVN uint32   `json:"min_firmware_svn"`
-	RTMR0          string   `json:"rtmr0"` // per shape: Google's firmware configuration (observed, reviewed)
+	RTMR0          string   `json:"rtmr0"` // per shape and build: Google's firmware configuration (observed)
 	RTMR1          string   `json:"rtmr1"` // = guest.boot.rtmr1 (computed from the image)
 	RTMR2          string   `json:"rtmr2"` // = guest.boot.rtmr2
 	BootDiskType   string   `json:"boot_disk_type"`
-	Zones          []string `json:"zones"` // where the set was observed; create refuses others
+	Zones          []string `json:"zones"` // the zones offered for the shape (the same on each of its sets); create refuses others
 }
 
 // GCPPlatform is how a VM of the release is created (cmd/e2e create --gcp and the adapter use exactly this).
@@ -77,7 +79,8 @@ type GCPPlatform struct {
 }
 
 // gcpShapes are the machine shapes a release offers: the verifier's set for each (by name) and its boot disk type
-// and the zones where that set was observed (the verifier's Source notes; docs/research 2026-11-21 G3).
+// and the zones offered for it, where its sets were seen at least on the first build (the verifier's Source notes;
+// docs/research 2026-11-21 G3); a later build's set gets the shape's list, not only where that build was seen.
 var gcpShapes = []struct {
 	shape, diskType string
 	zones           []string
@@ -107,31 +110,60 @@ func gcpRelease(src, out, tmp string) (*GCPRelease, error) {
 	}
 	r := &GCPRelease{Schema: GCPSchema, Guest: g, Platform: gcpPlatform()}
 	for _, sh := range gcpShapes {
-		var set *verifier.BootMeasurement
-		for i, b := range verifier.GCPBootMeasurements {
-			if b.OSImage == s.OSImageHash && strings.Contains(b.Name, " "+sh.shape+" ") {
-				if set != nil {
-					return nil, fmt.Errorf("two verifier GCP sets for %s", sh.shape)
-				}
-				set = &verifier.GCPBootMeasurements[i]
+		sets, err := gcpShapeSets(verifier.GCPBootMeasurements, sh.shape, s.OSImageHash)
+		if err != nil {
+			return nil, fmt.Errorf("%w (dstack %s)", err, s.Dstack)
+		}
+		for _, set := range sets {
+			// The image decides RTMR1 and RTMR2 (and the UKI): what the verifier pins must be what this image gives.
+			if !strings.EqualFold(set.RTMR1, g.Boot.RTMR1) || !strings.EqualFold(set.RTMR2, g.Boot.RTMR2) || !strings.EqualFold(set.UKI, g.Boot.UKI) {
+				return nil, fmt.Errorf("%s: the verifier pins RTMR1 %s, RTMR2 %s, UKI %s; the image gives %s, %s, %s", set.Name,
+					short(set.RTMR1), short(set.RTMR2), short(set.UKI), short(g.Boot.RTMR1), short(g.Boot.RTMR2), short(g.Boot.UKI))
 			}
+			r.BootSets = append(r.BootSets, GCPBootSet{Shape: sh.shape, Name: set.Name, MRTDs: slices.Clone(set.GoogleMRTDs),
+				MinFirmwareSVN: set.MinFirmwareSVN, RTMR0: set.RTMR0, RTMR1: set.RTMR1, RTMR2: set.RTMR2, BootDiskType: sh.diskType,
+				Zones: slices.Clone(sh.zones)})
 		}
-		if set == nil {
-			return nil, fmt.Errorf("no verifier GCP set for %s on dstack %s", sh.shape, s.Dstack)
-		}
-		// The image decides RTMR1 and RTMR2 (and the UKI): what the verifier pins must be what this image gives.
-		if !strings.EqualFold(set.RTMR1, g.Boot.RTMR1) || !strings.EqualFold(set.RTMR2, g.Boot.RTMR2) || !strings.EqualFold(set.UKI, g.Boot.UKI) {
-			return nil, fmt.Errorf("%s: the verifier pins RTMR1 %s, RTMR2 %s, UKI %s; the image gives %s, %s, %s", set.Name,
-				short(set.RTMR1), short(set.RTMR2), short(set.UKI), short(g.Boot.RTMR1), short(g.Boot.RTMR2), short(g.Boot.UKI))
-		}
-		if set.MRTD != verifier.MRTDGoogleEndorsed || len(set.GoogleMRTDs) == 0 {
-			return nil, fmt.Errorf("%s: no reviewed Google MRTD", set.Name)
-		}
-		r.BootSets = append(r.BootSets, GCPBootSet{Shape: sh.shape, Name: set.Name, MRTDs: slices.Clone(set.GoogleMRTDs),
-			MinFirmwareSVN: set.MinFirmwareSVN, RTMR0: set.RTMR0, RTMR1: set.RTMR1, RTMR2: set.RTMR2, BootDiskType: sh.diskType,
-			Zones: slices.Clone(sh.zones)})
 	}
 	return r, nil
+}
+
+// gcpShapeSets are the verifier's sets for shape on the OS image osImage, in the verifier's order: one per Google
+// firmware build and host configuration seen (RTMR0), at least one. Refused: none; a set that isn't a Google one or
+// doesn't pin exactly one Google MRTD (its RTMR0 was observed with one build: a set naming two would accept either
+// build's MRTD with the other's RTMR0); and two sets a quote couldn't tell apart, which would make the release's sets
+// ambiguous: the same name or the same RTMR0 (gcpBoot takes the first set whose RTMR0-2 match, so the second could
+// never match). Two sets may pin the same MRTD with different RTMR0s (hosts serving other ACPI tables under the same
+// firmware). The sets of one shape share RTMR1, RTMR2 and the UKI: the image gives those, whatever Google's firmware.
+func gcpShapeSets(sets []verifier.BootMeasurement, shape, osImage string) ([]*verifier.BootMeasurement, error) {
+	var out []*verifier.BootMeasurement
+	for i, b := range sets {
+		if b.OSImage == osImage && strings.Contains(b.Name, " "+shape+" ") {
+			out = append(out, &sets[i])
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no verifier GCP set for %s", shape)
+	}
+	for i, s := range out {
+		if s.MRTD != verifier.MRTDGoogleEndorsed || len(s.GoogleMRTDs) == 0 {
+			return nil, fmt.Errorf("%s: no pinned Google MRTD", s.Name)
+		}
+		if len(s.GoogleMRTDs) != 1 {
+			return nil, fmt.Errorf("%s pins %d Google builds; a set's RTMR0 was observed with one", s.Name, len(s.GoogleMRTDs))
+		}
+		for _, o := range out[:i] {
+			switch {
+			case s.Name == o.Name:
+				return nil, fmt.Errorf("two verifier GCP sets for %s named %q", shape, s.Name)
+			case strings.EqualFold(s.RTMR0, o.RTMR0):
+				return nil, fmt.Errorf("two verifier GCP sets for %s with RTMR0 %s: %s and %s", shape, short(s.RTMR0), o.Name, s.Name)
+			case !strings.EqualFold(s.RTMR1, o.RTMR1) || !strings.EqualFold(s.RTMR2, o.RTMR2) || !strings.EqualFold(s.UKI, o.UKI):
+				return nil, fmt.Errorf("%s and %s: the same image on one shape with another RTMR1, RTMR2 or UKI", o.Name, s.Name)
+			}
+		}
+	}
+	return out, nil
 }
 
 func short(h string) string {
@@ -139,6 +171,14 @@ func short(h string) string {
 		return h[:16] + "…"
 	}
 	return h
+}
+
+func shortAll(hs []string) []string {
+	out := make([]string, len(hs))
+	for i, h := range hs {
+		out[i] = short(h)
+	}
+	return out
 }
 
 // gcpSource is the dstack tarball's path: $TACY_DSTACK_GCP_SRC, the cache, or a fresh download into the cache (or
@@ -208,7 +248,7 @@ func fileSHA256(p string) (string, error) {
 // (fetched from Google's bucket, checked offline against the root compiled into the verifier, internal/gcetcb), at
 // or above the set's minimum SVN; the release's sets must be the verifier's at this commit. It prints what Google
 // signed about each build (SVN, date, changelist, the firmware binary's sha384). RTMR0 isn't checked here: it is a
-// reviewed pin from observed boots, which only a quote from a VM of that shape shows.
+// pin from observed boots, which only a quote from a VM of that shape shows.
 func gcpEndorsements(path string) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -249,7 +289,8 @@ func gcpEndorsements(path string) error {
 				seen[h] = true
 			}
 		}
-		fmt.Printf("PINNED: %s RTMR0 %s (Google's firmware configuration for the shape, observed: not rebuildable)\n", s.Shape, short(s.RTMR0))
+		fmt.Printf("PINNED: %s RTMR0 %s with MRTD %s (Google's firmware configuration for the shape on that build, observed: not rebuildable)\n",
+			s.Shape, short(s.RTMR0), strings.Join(shortAll(s.MRTDs), ", "))
 	}
 	return nil
 }

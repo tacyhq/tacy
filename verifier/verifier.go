@@ -13,7 +13,7 @@
 //     key provider none, which measures no os-image-hash, the image of the pinned boot set the measurements match
 //   - the boot measurements (MRTD, RTMR0-2: firmware, its configuration and the VM shape, kernel, command line
 //     with the root filesystem hash, initramfs) are one of the pinned sets (BootMeasurements), for that OS image
-//   - on Google Cloud (only with Policy.WithGCP): the MRTD is a Google build we reviewed (pinned per set) that
+//   - on Google Cloud (only with Policy.WithGCP): the MRTD is a Google build pinned per set once observed that
 //     Google's signed firmware endorsement (gcetcb) also lists, and RTMR0-2 are a pinned GCP set whose firmware log
 //     holds the dstack UKI; Phala quotes never get this check
 //   - the VM's keys are made inside it at boot (key provider none), or in the explicit KMS fallback come from a

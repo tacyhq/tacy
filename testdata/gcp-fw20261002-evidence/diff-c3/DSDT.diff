@@ -1,0 +1,265 @@
+--- diff-c3/norm-old/DSDT.dsl	2026-12-14 16:55:00
++++ diff-c3/norm-new/DSDT.dsl	2026-12-14 16:55:00
+@@ -6,9 +6,9 @@
+  *
+  * Original Table Header:
+  *     Signature        "DSDT"
+- *     Length           0x00001DED (7661)
++ *     Length           0x00001D72 (7538)
+  *     Revision         0x02
+- *     Checksum         0xAA
++ *     Checksum         0x7A
+  *     OEM ID           "Google"
+  *     OEM Table ID     "GOOGDSDT"
+  *     OEM Revision     0x00000001 (1)
+@@ -54,8 +54,7 @@
+         {
+             Name (_HID, EisaId ("PNP0A03") /* PCI Bus */)  // _HID: Hardware ID
+             Name (_UID, One)  // _UID: Unique ID
+-            Name (_BBN, Zero)  // _BBN: BIOS Bus Number
+-            Name (_PXM, Zero)  // _PXM: Device Proximity
++            Name (_ADR, Zero)  // _ADR: Address
+             Name (CRES, ResourceTemplate ()
+             {
+                 WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode,
+@@ -80,39 +79,25 @@
+                     ,, _Y01, TypeStatic, DenseTranslation)
+                 WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
+                     0x0000,             // Granularity
+-                    0x0000,             // Range Minimum
+-                    0x0FFF,             // Range Maximum
++                    0x1000,             // Range Minimum
++                    0xFFFF,             // Range Maximum
+                     0x0000,             // Translation Offset
+-                    0x1000,             // Length
++                    0xF000,             // Length
+                     ,, _Y03, TypeStatic, DenseTranslation)
+-                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
+-                    0x0000,             // Granularity
+-                    0x0000,             // Range Minimum
+-                    0x0000,             // Range Maximum
+-                    0x0000,             // Translation Offset
+-                    0x0000,             // Length
+-                    ,, _Y04, TypeStatic, DenseTranslation)
+-                WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
+-                    0x0000,             // Granularity
+-                    0xA000,             // Range Minimum
+-                    0xBFFF,             // Range Maximum
+-                    0x0000,             // Translation Offset
+-                    0x2000,             // Length
+-                    ,, , TypeStatic, DenseTranslation)
+                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, Cacheable, ReadWrite,
+                     0x00000000,         // Granularity
+                     0x00000000,         // Range Minimum
+                     0x00000000,         // Range Maximum
+                     0x00000000,         // Translation Offset
+                     0x00000000,         // Length
+-                    ,, _Y05, AddressRangeMemory, TypeStatic)
++                    ,, _Y04, AddressRangeMemory, TypeStatic)
+                 DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                     0x00000000,         // Granularity
+                     0x00000000,         // Range Minimum
+                     0x00000000,         // Range Maximum
+                     0x00000000,         // Translation Offset
+                     0x00000000,         // Length
+-                    ,, _Y06, AddressRangeMemory, TypeStatic)
++                    ,, _Y05, AddressRangeMemory, TypeStatic)
+             })
+             Name (CRWM, ResourceTemplate ()
+             {
+@@ -122,7 +107,7 @@
+                     0x00000000,         // Range Maximum
+                     0x00000000,         // Translation Offset
+                     0x00000000,         // Length
+-                    ,, _Y07, AddressRangeMemory, TypeStatic)
++                    ,, _Y06, AddressRangeMemory, TypeStatic)
+             })
+             Name (CR64, ResourceTemplate ()
+             {
+@@ -132,7 +117,7 @@
+                     0x0000000000000000, // Range Maximum
+                     0x0000000000000000, // Translation Offset
+                     0x0000000000000000, // Length
+-                    ,, _Y08, AddressRangeMemory, TypeStatic)
++                    ,, _Y07, AddressRangeMemory, TypeStatic)
+             })
+             Name (PBBS, 0x0000)
+             Name (PBBE, 0x00FF)
+@@ -163,9 +148,18 @@
+             Name (PWSA, 0x00000000)
+             Name (PWEA, 0x00000000)
+             Name (PB1V, 0x01)
+-            Name (PB1S, 0x00000000C0000000)
+-            Name (PB1E, 0x00000000C00FFFFF)
+-            Name (PB1L, 0x0000000000100000)
++            Name (PB1S, Buffer (0x08)
++            {
++                 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00   // ........
++            })
++            Name (PB1E, Buffer (0x08)
++            {
++                 0xFF, 0xFF, 0x0F, 0xC0, 0x00, 0x00, 0x00, 0x00   // ........
++            })
++            Name (PB1L, Buffer (0x08)
++            {
++                 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00   // ........
++            })
+             Name (PPCI, 0x0CF8)
+             Name (VGAS, 0x000A0000)
+             Name (VGAL, 0x00020000)
+@@ -194,26 +188,15 @@
+                 CreateWordField (CRES, \_SB.PCI0._Y03._LEN, CLEN)  // _LEN: Length
+                 CMIN = (PMIN + PLEN) /* \_SB_.PCI0._CRS.PLEN */
+                 CLEN = ((CMAX - CMIN) + One)
+-                CreateWordField (CRES, \_SB.PCI0._Y04._MIN, IS32)  // _MIN: Minimum Base Address
+-                CreateWordField (CRES, \_SB.PCI0._Y04._MAX, IE32)  // _MAX: Maximum Base Address
+-                CreateWordField (CRES, \_SB.PCI0._Y04._LEN, IL32)  // _LEN: Length
+-                IS32 = PBIS /* \_SB_.PCI0.PBIS */
+-                IE32 = PBIE /* \_SB_.PCI0.PBIE */
+-                IL32 = ((PBIE - PBIS) + One)
+-                If ((!ZBR && ((IS32 == Zero) && (IE32 == Zero))))
+-                {
+-                    IL32 = Zero
+-                }
+-
+-                CreateDWordField (CRES, \_SB.PCI0._Y05._MIN, FMIN)  // _MIN: Minimum Base Address
+-                CreateDWordField (CRES, \_SB.PCI0._Y05._MAX, FMAX)  // _MAX: Maximum Base Address
+-                CreateDWordField (CRES, \_SB.PCI0._Y05._LEN, FLEN)  // _LEN: Length
++                CreateDWordField (CRES, \_SB.PCI0._Y04._MIN, FMIN)  // _MIN: Minimum Base Address
++                CreateDWordField (CRES, \_SB.PCI0._Y04._MAX, FMAX)  // _MAX: Maximum Base Address
++                CreateDWordField (CRES, \_SB.PCI0._Y04._LEN, FLEN)  // _LEN: Length
+                 FMIN = VGAS /* \_SB_.PCI0.VGAS */
+                 FMAX = ((VGAS + VGAL) - One)
+                 FLEN = VGAL /* \_SB_.PCI0.VGAL */
+-                CreateDWordField (CRES, \_SB.PCI0._Y06._MIN, PS32)  // _MIN: Minimum Base Address
+-                CreateDWordField (CRES, \_SB.PCI0._Y06._MAX, PE32)  // _MAX: Maximum Base Address
+-                CreateDWordField (CRES, \_SB.PCI0._Y06._LEN, PL32)  // _LEN: Length
++                CreateDWordField (CRES, \_SB.PCI0._Y05._MIN, PS32)  // _MIN: Minimum Base Address
++                CreateDWordField (CRES, \_SB.PCI0._Y05._MAX, PE32)  // _MAX: Maximum Base Address
++                CreateDWordField (CRES, \_SB.PCI0._Y05._LEN, PL32)  // _LEN: Length
+                 If ((PWS0 != Zero))
+                 {
+                     PS32 = PWS0 /* \_SB_.PCI0.PWS0 */
+@@ -233,9 +216,9 @@
+                 }
+ 
+                 Local0 = CRES /* \_SB_.PCI0.CRES */
+-                CreateDWordField (CRWM, \_SB.PCI0._Y07._MIN, RS32)  // _MIN: Minimum Base Address
+-                CreateDWordField (CRWM, \_SB.PCI0._Y07._MAX, RE32)  // _MAX: Maximum Base Address
+-                CreateDWordField (CRWM, \_SB.PCI0._Y07._LEN, RL32)  // _LEN: Length
++                CreateDWordField (CRWM, \_SB.PCI0._Y06._MIN, RS32)  // _MIN: Minimum Base Address
++                CreateDWordField (CRWM, \_SB.PCI0._Y06._MAX, RE32)  // _MAX: Maximum Base Address
++                CreateDWordField (CRWM, \_SB.PCI0._Y06._LEN, RL32)  // _LEN: Length
+                 If ((PWS1 != Zero))
+                 {
+                     RS32 = PWS1 /* \_SB_.PCI0.PWS1 */
+@@ -321,9 +304,9 @@
+                     Return (Local0)
+                 }
+ 
+-                CreateQWordField (CR64, \_SB.PCI0._Y08._MIN, PS64)  // _MIN: Minimum Base Address
+-                CreateQWordField (CR64, \_SB.PCI0._Y08._MAX, PE64)  // _MAX: Maximum Base Address
+-                CreateQWordField (CR64, \_SB.PCI0._Y08._LEN, PL64)  // _LEN: Length
++                CreateQWordField (CR64, \_SB.PCI0._Y07._MIN, PS64)  // _MIN: Minimum Base Address
++                CreateQWordField (CR64, \_SB.PCI0._Y07._MAX, PE64)  // _MAX: Maximum Base Address
++                CreateQWordField (CR64, \_SB.PCI0._Y07._LEN, PL64)  // _LEN: Length
+                 PS64 = PB1S /* \_SB_.PCI0.PB1S */
+                 PE64 = PB1E /* \_SB_.PCI0.PB1E */
+                 PL64 = PB1L /* \_SB_.PCI0.PB1L */
+@@ -1634,15 +1617,15 @@
+                     0x0000,             // Range Maximum
+                     0x00,               // Alignment
+                     0x00,               // Length
+-                    _Y09)
++                    _Y08)
+                 IRQNoFlags ()
+                     {4}
+             })
+             Method (_CRS, 0, NotSerialized)  // _CRS: Current Resource Settings
+             {
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM1._Y09._MIN, CMIN)  // _MIN: Minimum Base Address
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM1._Y09._MAX, CMAX)  // _MAX: Maximum Base Address
+-                CreateByteField (CRES, \_SB.PCI0.ISA.COM1._Y09._LEN, CLEN)  // _LEN: Length
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM1._Y08._MIN, CMIN)  // _MIN: Minimum Base Address
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM1._Y08._MAX, CMAX)  // _MAX: Maximum Base Address
++                CreateByteField (CRES, \_SB.PCI0.ISA.COM1._Y08._LEN, CLEN)  // _LEN: Length
+                 CMIN = C1AD /* \_SB_.PCI0.ISA_.C1AD */
+                 CMAX = C1AD /* \_SB_.PCI0.ISA_.C1AD */
+                 CLEN = 0x08
+@@ -1690,15 +1673,15 @@
+                     0x0000,             // Range Maximum
+                     0x00,               // Alignment
+                     0x00,               // Length
+-                    _Y0A)
++                    _Y09)
+                 IRQNoFlags ()
+                     {3}
+             })
+             Method (_CRS, 0, NotSerialized)  // _CRS: Current Resource Settings
+             {
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM2._Y0A._MIN, CMIN)  // _MIN: Minimum Base Address
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM2._Y0A._MAX, CMAX)  // _MAX: Maximum Base Address
+-                CreateByteField (CRES, \_SB.PCI0.ISA.COM2._Y0A._LEN, CLEN)  // _LEN: Length
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM2._Y09._MIN, CMIN)  // _MIN: Minimum Base Address
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM2._Y09._MAX, CMAX)  // _MAX: Maximum Base Address
++                CreateByteField (CRES, \_SB.PCI0.ISA.COM2._Y09._LEN, CLEN)  // _LEN: Length
+                 CMIN = C2AD /* \_SB_.PCI0.ISA_.C2AD */
+                 CMAX = C2AD /* \_SB_.PCI0.ISA_.C2AD */
+                 CLEN = 0x08
+@@ -1732,15 +1715,15 @@
+                     0x0000,             // Range Maximum
+                     0x00,               // Alignment
+                     0x00,               // Length
+-                    _Y0B)
++                    _Y0A)
+                 IRQNoFlags ()
+                     {6}
+             })
+             Method (_CRS, 0, NotSerialized)  // _CRS: Current Resource Settings
+             {
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM3._Y0B._MIN, CMIN)  // _MIN: Minimum Base Address
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM3._Y0B._MAX, CMAX)  // _MAX: Maximum Base Address
+-                CreateByteField (CRES, \_SB.PCI0.ISA.COM3._Y0B._LEN, CLEN)  // _LEN: Length
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM3._Y0A._MIN, CMIN)  // _MIN: Minimum Base Address
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM3._Y0A._MAX, CMAX)  // _MAX: Maximum Base Address
++                CreateByteField (CRES, \_SB.PCI0.ISA.COM3._Y0A._LEN, CLEN)  // _LEN: Length
+                 CMIN = C3AD /* \_SB_.PCI0.ISA_.C3AD */
+                 CMAX = C3AD /* \_SB_.PCI0.ISA_.C3AD */
+                 CLEN = 0x08
+@@ -1774,15 +1757,15 @@
+                     0x0000,             // Range Maximum
+                     0x00,               // Alignment
+                     0x00,               // Length
+-                    _Y0C)
++                    _Y0B)
+                 IRQNoFlags ()
+                     {7}
+             })
+             Method (_CRS, 0, NotSerialized)  // _CRS: Current Resource Settings
+             {
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM4._Y0C._MIN, CMIN)  // _MIN: Minimum Base Address
+-                CreateWordField (CRES, \_SB.PCI0.ISA.COM4._Y0C._MAX, CMAX)  // _MAX: Maximum Base Address
+-                CreateByteField (CRES, \_SB.PCI0.ISA.COM4._Y0C._LEN, CLEN)  // _LEN: Length
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM4._Y0B._MIN, CMIN)  // _MIN: Minimum Base Address
++                CreateWordField (CRES, \_SB.PCI0.ISA.COM4._Y0B._MAX, CMAX)  // _MAX: Maximum Base Address
++                CreateByteField (CRES, \_SB.PCI0.ISA.COM4._Y0B._LEN, CLEN)  // _LEN: Length
+                 CMIN = C4AD /* \_SB_.PCI0.ISA_.C4AD */
+                 CMAX = C4AD /* \_SB_.PCI0.ISA_.C4AD */
+                 CLEN = 0x08
+@@ -2029,14 +2012,14 @@
+ 
+         Name (PRR0, ResourceTemplate ()
+         {
+-            Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, _Y0D)
++            Interrupt (ResourceConsumer, Level, ActiveHigh, Shared, ,, _Y0C)
+             {
+                 0x00000000,
+             }
+         })
+         Method (IQCR, 1, Serialized)
+         {
+-            CreateDWordField (PRR0, \_SB._Y0D._INT, PRRI)  // _INT: Interrupts
++            CreateDWordField (PRR0, \_SB._Y0C._INT, PRRI)  // _INT: Interrupts
+             If ((Arg0 < 0x80))
+             {
+                 PRRI = Arg0

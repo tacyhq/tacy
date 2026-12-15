@@ -1,0 +1,17 @@
+--- diff-c3/norm-old/SSDT1.dsl	2026-12-14 16:55:00
++++ diff-c3/norm-new/SSDT1.dsl	2026-12-14 16:55:00
+@@ -8,12 +8,12 @@
+  *     Signature        "SSDT"
+  *     Length           0x00000316 (790)
+  *     Revision         0x02
+- *     Checksum         0xFD
++ *     Checksum         0xFF
+  *     OEM ID           "GOOGLE"
+  *     OEM Table ID     "Tpm2Tabl"
+  *     OEM Revision     0x00001000 (4096)
+  *     Compiler ID      "INTL"
+- *     Compiler Version 0x20250807 (539297799)
++ *     Compiler Version 0x20260408 (539362312)
+  */
+ DefinitionBlock ("", "SSDT", 2, "GOOGLE", "Tpm2Tabl", 0x00001000)
+ {

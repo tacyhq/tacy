@@ -13,8 +13,9 @@
 //     that are never used) with the image's vm_config (its os-image-hash and GCP measurement files).
 //
 // What Google's firmware adds can't be computed from the image: the MRTD (Google's firmware build; pinned to builds we
-// reviewed plus Google's signed endorsement, verifier.GCPBootMeasurements) and RTMR0 (its configuration volume,
-// Secure Boot variables, ACPI tables per machine shape, boot variables; pinned per shape from observed boots).
+// reviewed plus Google's signed endorsement, verifier.GCPBootMeasurements) and RTMR0 (the start of the firmware image,
+// Secure Boot variables, the host's ACPI tables per machine shape, boot variables; pinned per shape and firmware build
+// from observed boots).
 //
 // Integrity of what Google boots doesn't rest on these files: the quote's RTMR1 binds the disk's GPT, the UKI and
 // its kernel, RTMR2 the UKI's sections (its command line carries the root file system's dm-verity hash), RTMR3 the

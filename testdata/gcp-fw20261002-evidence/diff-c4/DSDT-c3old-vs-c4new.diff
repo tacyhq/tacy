@@ -1,0 +1,54 @@
+--- diff-c4/DSDT-c3old.dsl	2026-12-14 17:04:40
++++ diff-c4/DSDT-c4new.dsl	2026-12-14 17:04:40
+@@ -6,9 +6,9 @@
+  *
+  * Original Table Header:
+  *     Signature        "DSDT"
+- *     Length           0x00001DED (7661)
++ *     Length           0x00001DF6 (7670)
+  *     Revision         0x02
+- *     Checksum         0xAA
++ *     Checksum         0xD7
+  *     OEM ID           "Google"
+  *     OEM Table ID     "GOOGDSDT"
+  *     OEM Revision     0x00000001 (1)
+@@ -48,7 +48,7 @@
+ 
+     Scope (_SB)
+     {
+-        Name (POSC, Zero)
++        Name (POSC, One)
+         Name (ZBR, Zero)
+         Device (PCI0)
+         {
+@@ -138,7 +138,7 @@
+             Name (PBBE, 0x00FF)
+             Name (PBIS, 0x0000)
+             Name (PBIE, 0x0000)
+-            Name (PB0S, 0xC0100000)
++            Name (PB0S, 0xD0000000)
+             Name (PB0E, 0xFEBFEFFF)
+             Name (PWS0, 0x00000000)
+             Name (PWE0, 0x00000000)
+@@ -163,9 +163,18 @@
+             Name (PWSA, 0x00000000)
+             Name (PWEA, 0x00000000)
+             Name (PB1V, 0x01)
+-            Name (PB1S, 0x00000000C0000000)
+-            Name (PB1E, 0x00000000C00FFFFF)
+-            Name (PB1L, 0x0000000000100000)
++            Name (PB1S, Buffer (0x08)
++            {
++                 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00   // ........
++            })
++            Name (PB1E, Buffer (0x08)
++            {
++                 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0x00, 0x00   // ........
++            })
++            Name (PB1L, Buffer (0x08)
++            {
++                 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00   // ........
++            })
+             Name (PPCI, 0x0CF8)
+             Name (VGAS, 0x000A0000)
+             Name (VGAL, 0x00020000)

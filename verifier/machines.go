@@ -174,7 +174,7 @@ func (r *Result) checkMachine(ctx context.Context, q *tdx.Quote, att *proto.Atte
 const FactMachineHost = "machine host"
 
 // onBootSet: the quote's MRTD and RTMR0-2 are exactly one of p's boot sets, a Google Cloud one (google: its MRTD one
-// of the reviewed Google builds; gcpBoot checks the endorsement, the UKI and key provider none after the machine
+// of the pinned Google builds; gcpBoot checks the endorsement, the UKI and key provider none after the machine
 // check) or another (the MRTD pinned).
 func onBootSet(q *tdx.Quote, p Policy, google bool) bool {
 	sets := p.Boot

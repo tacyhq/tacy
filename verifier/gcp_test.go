@@ -35,7 +35,8 @@ var gcpRecordings = []string{"gcp-066-c3-us-central1-a.json", "gcp-066-c3-us-cen
 	"gcp-066-c3-us-east1-c.json", "gcp-066-c4-us-east4-c-1.json", "gcp-066-c4-us-central1-f.json",
 	"gcp-066-c3s8-us-central1-a.json", "gcp-066-c3s8-us-east1-c.json", "gcp-066-c3s22-us-central1-a.json"}
 
-// gcpSetOf is the GCP set a recording's name says it is (c3-standard-4, c4-standard-2, c3-standard-8, c3-standard-22).
+// gcpSetOf is the GCP set a recording's name says it is: its shape (c3-standard-4, c4-standard-2, c3-standard-8,
+// c3-standard-22) and Google firmware build (-fw20261002-: the 2026-10-02 build; else the 2026-07-31 one).
 func gcpSetOf(name string) BootMeasurement {
 	shape := "c3-standard-4"
 	switch {
@@ -46,12 +47,16 @@ func gcpSetOf(name string) BootMeasurement {
 	case strings.Contains(name, "-c3s22-"):
 		shape = "c3-standard-22"
 	}
+	build := mrtdGoogle20260731
+	if strings.Contains(name, "-fw20261002-") {
+		build = mrtdGoogle20261002
+	}
 	for _, b := range GCPBootMeasurements {
-		if strings.Contains(b.Name, " "+shape+" ") {
+		if strings.Contains(b.Name, " "+shape+" ") && slices.Contains(b.GoogleMRTDs, build) {
 			return b
 		}
 	}
-	panic("no GCP set for " + shape)
+	panic("no GCP set for " + shape + " on " + build[:16])
 }
 
 var gcpCollateralNow = time.Date(2026, 11, 21, 5, 24, 52, 0, time.UTC)
@@ -165,10 +170,16 @@ func TestRecordedGCP(t *testing.T) {
 }
 
 // The pinned set is what the recordings' firmware logs replay to, RTMR1's boot applications hold the UKI, and the
-// recordings' MRTD is the set's pinned Google build.
+// recordings' MRTD is the set's pinned Google build (the only one it pins): the 2026-07-31 recordings and the
+// 2026-10-02 ones (gcpbuilds_test.go), diag and control included.
 func TestGCPSetIsTheRecordings(t *testing.T) {
-	for _, name := range gcpRecordings {
+	all := append(append(slices.Clone(gcpRecordings), gcpFW1002Clean...), gcpFW1002Diag...)
+	for _, name := range append(all, gcpFW0731Control) {
 		s := gcpSetOf(name)
+		want := mrtdGoogle20260731
+		if strings.Contains(name, "-fw20261002-") {
+			want = mrtdGoogle20261002
+		}
 		a, _, _, _ := loadNone(t, name)
 		q, err := tdx.Parse(rawQuote(t, a))
 		if err != nil {
@@ -186,18 +197,20 @@ func TestGCPSetIsTheRecordings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if hex.EncodeToString(q.MrTd) != mrtdGoogleNov || !slices.Contains(s.GoogleMRTDs, mrtdGoogleNov) || hex.EncodeToString(q.Rtmrs[0]) != s.RTMR0 ||
+		if hex.EncodeToString(q.MrTd) != want || !slices.Equal(s.GoogleMRTDs, []string{want}) || hex.EncodeToString(q.Rtmrs[0]) != s.RTMR0 ||
 			hex.EncodeToString(q.Rtmrs[1]) != s.RTMR1 || hex.EncodeToString(q.Rtmrs[2]) != s.RTMR2 || !slices.Contains(apps, s.UKI) {
 			t.Fatalf("%s: the recording isn't the pinned set (apps %v)", name, apps)
 		}
 	}
-	// The shapes share the firmware and the UKI: only RTMR0 differs, and no two shapes share one.
+	// The shapes and builds share the image and the UKI: only RTMR0 and the Google build (one each) differ, and no two
+	// sets share an RTMR0 (TestGCPSetsPerBuild: why).
 	c3 := GCPBootMeasurements[0]
 	rtmr0 := map[string]string{}
 	for _, s := range GCPBootMeasurements {
 		if s.RTMR1 != c3.RTMR1 || s.RTMR2 != c3.RTMR2 || s.UKI != c3.UKI || s.OSImage != c3.OSImage || s.MRTD != c3.MRTD ||
-			s.MinFirmwareSVN != c3.MinFirmwareSVN || !slices.Equal(s.GoogleMRTDs, c3.GoogleMRTDs) {
-			t.Fatalf("%s should differ from %s in RTMR0 only", s.Name, c3.Name)
+			s.MinFirmwareSVN != c3.MinFirmwareSVN || len(s.GoogleMRTDs) != 1 ||
+			(s.GoogleMRTDs[0] != mrtdGoogle20260731 && s.GoogleMRTDs[0] != mrtdGoogle20261002) {
+			t.Fatalf("%s should differ from %s in RTMR0 and its one Google build only", s.Name, c3.Name)
 		}
 		if other, ok := rtmr0[s.RTMR0]; ok {
 			t.Fatalf("%s and %s share RTMR0", s.Name, other)
@@ -337,7 +350,7 @@ func TestGCPRefusals(t *testing.T) {
 		fetches           int
 	}{
 		{name: "an MRTD neither pinned nor endorsed (other firmware)", check: GCPBootCheck,
-			want: "isn't a Google firmware build we reviewed", quote: func(q *tdx.Quote) { q.MrTd[5] ^= 1 }},
+			want: "isn't a Google firmware build pinned for", quote: func(q *tdx.Quote) { q.MrTd[5] ^= 1 }},
 		{name: "an MRTD we pinned but Google never endorsed (the endorsement stays required)", check: GCPBootCheck,
 			want: "no Google endorsement for MRTD", quote: func(q *tdx.Quote) { q.MrTd[5] ^= 1 }, boot: pinOther, fetches: 1},
 		{name: "a genuine endorsement of another firmware build served for this MRTD", check: GCPBootCheck,
@@ -452,7 +465,7 @@ func TestGCPNoneComposeRules(t *testing.T) {
 // Google's older firmware is still endorsed, but a genuine quote on it doesn't pass: an earlier dstack 0.6.1 test quote of
 // 2026-10-13 (testdata/gcp-061-poc2-20261013.json) carries MRTD c1ee9c16…, which Google's signed
 // endorsement lists (SVN 2, like today's build), so the endorsement alone would accept a downgrade to it. It isn't
-// one of the sets' GoogleMRTDs (TestGCPEndorsedButUnpinnedMRTD), and the pinned RTMR0 refuses it too: that firmware measures another configuration firmware volume (and other ACPI tables). Nothing is
+// one of the sets' GoogleMRTDs (TestGCPEndorsedButUnpinnedMRTD), and the pinned RTMR0 refuses it too: its first event measures the start of that firmware's image (and the ACPI tables differ). Nothing is
 // fetched, since no GCP set's RTMR0-2 match.
 func TestGCPOlderFirmwareRefused(t *testing.T) {
 	raw, err := os.ReadFile("../testdata/gcp-061-poc2-20261013.json")
@@ -490,8 +503,9 @@ func TestGCPOlderFirmwareRefused(t *testing.T) {
 	if _, err := matchBoot(q, GCPBootMeasurements[0].OSImage, out); err == nil || !strings.Contains(err.Error(), "RTMR0") {
 		t.Fatalf("matchBoot: %v", err)
 	}
-	// RTMR0's configuration firmware volume event (EV_EFI_PLATFORM_FIRMWARE_BLOB2) differs between the two builds.
-	cfv := func(ev []tdx.Event) string {
+	// RTMR0's first event (EV_EFI_PLATFORM_FIRMWARE_BLOB2: the sha384 of the first 128 KiB of the firmware image)
+	// differs between the two builds.
+	fwStart := func(ev []tdx.Event) string {
 		for _, e := range ev {
 			if e.IMR == 0 && e.EventType == 0x8000000a {
 				return e.Digest
@@ -505,8 +519,8 @@ func TestGCPOlderFirmwareRefused(t *testing.T) {
 	}
 	json.Unmarshal(a.Quote, &ql)
 	now, _ := tdx.ParseEventLog(ql.EventLog)
-	if cfv(ev) == "" || cfv(now) == "" || cfv(ev) == cfv(now) {
-		t.Fatalf("CFV events %q %q", cfv(ev), cfv(now))
+	if fwStart(ev) == "" || fwStart(now) == "" || fwStart(ev) == fwStart(now) {
+		t.Fatalf("firmware image events %q %q", fwStart(ev), fwStart(now))
 	}
 }
 
@@ -605,7 +619,7 @@ func TestGCPOtherShapeRefused(t *testing.T) {
 
 // Review H1: an MRTD Google endorses but we haven't reviewed is refused. The genuine c3 quote with its MRTD swapped
 // for Google's October build (c1ee9c16…: genuinely endorsed, SVN 2, the set's floor) and every other register as
-// pinned would pass on the endorsement alone; the set's GoogleMRTDs (the builds we reviewed) refuse it, before any
+// pinned would pass on the endorsement alone; the set's GoogleMRTDs (the builds pinned once observed) refuse it, before any
 // fetch.
 func TestGCPEndorsedButUnpinnedMRTD(t *testing.T) {
 	oct, _ := hex.DecodeString(mrtdGoogleOct)
@@ -617,7 +631,7 @@ func TestGCPEndorsedButUnpinnedMRTD(t *testing.T) {
 	p := Policy{AllowStaleTCB: true, Compose: []byte(compose), AppCompose: []byte(attested), GoogleGetter: g, Now: gcpCollateralNow, Machines: gcpMachines(t),
 		VerifyQuote: changeQuote(func(q *tdx.Quote) { q.MrTd = slices.Clone(oct) })}.WithGCP()
 	res, err := Verify(context.Background(), a, nonce, p)
-	want := "MRTD c1ee9c16e3afc506… isn't a Google firmware build we reviewed for " + GCPBootMeasurements[0].Name +
+	want := "MRTD c1ee9c16e3afc506… isn't a Google firmware build pinned for " + GCPBootMeasurements[0].Name +
 		" (pinned: f21e6b48743fe14c…); Google's endorsement alone isn't enough"
 	if err == nil || !strings.HasPrefix(err.Error(), GCPBootCheck+": ") || !strings.Contains(err.Error(), want) ||
 		res.HPKEPublicKey != nil || g.calls != 0 {

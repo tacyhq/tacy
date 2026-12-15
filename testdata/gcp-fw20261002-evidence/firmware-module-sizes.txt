@@ -1,0 +1,121 @@
+--- per changed module: payload size old/new and differing bytes (same-size payloads)
+  ArpDxe                               old   31690 new   31626  size changed
+  BdsDxe                               old  269102 new  269038  size changed
+  ConPlatformDxe                       old   24714 new   24778  size changed
+  ConSplitterDxe                       old   38730 new   38666  size changed
+  DisplayEngine                        old   90358 new   90166  size changed
+  DxeCore                              old  318538 new  318602  size changed
+  EhciDxe                              old   44170 new   44234  size changed
+  GraphicsConsoleDxe                   old   31626 new   31498  size changed
+  HiiDatabase                          old  130478 new  130286  size changed
+  LegacyBiosDxe                        old   72958 new   73022  size changed
+  LinuxInitrdDynamicShellCommand       old   40484 new   40548  size changed
+  NvmExpressDxe                        old   48522 new   48458  size changed
+  PciHostBridgeDxe                     old   55386 new   55322  size changed
+  PciSioSerialDxe                      old   32010 new   31946  size changed
+  ScsiBus                              old   23818 new   23754  size changed
+  ScsiDisk                             old   51722 new   51786  size changed
+  SecurityStubDxe                      old  191470 new  191406  size changed
+  SetupBrowser                         old  108196 new  108452  size changed
+  Tcg2Dxe                              old  202522 new  202586  size changed
+  TcpDxe                               old   82442 new   82250  size changed
+  UdfDxe                               old   33098 new   33034  size changed
+  UefiPxeBcDxe                         old   85574 new   85702  size changed
+  UiApp                                old  282762 new  282698  size changed
+  Virtio10                             old   27082 new   27018  size changed
+  VirtioBlkDxe                         old   20234 new   20170  size changed
+  VirtioRngDxe                         old   18826 new   18762  size changed
+  VirtioScsiDxe                        old   21066 new   21002  size changed
+  httpDynamicCommand                   old   62052 new   61796  size changed
+  tftpDynamicCommand                   old   53092 new   52964  size changed
+  CpuIo2Dxe                            old   17372 new   17372  44 bytes differ
+  DpcDxe                               old   14876 new   14876  44 bytes differ
+  EnglishDxe                           old   14666 new   14666  44 bytes differ
+  IncompatiblePciDeviceSupportDxe      old   14428 new   14428  44 bytes differ
+  Legacy8259                           old   13724 new   13724  44 bytes differ
+  LogoDxe                              old   25152 new   25152  44 bytes differ
+  Metronome                            old   16686 new   16686  44 bytes differ
+  MonotonicCounterRuntimeDxe           old   28736 new   28736  44 bytes differ
+  NullMemoryTestDxe                    old   14766 new   14766  44 bytes differ
+  ReportStatusCodeRouterPei            old   14140 new   14140  44 bytes differ
+  ResetSystemRuntimeDxe                old   41006 new   41006  44 bytes differ
+  Tcg2ConfigPei                        old   18494 new   18494  44 bytes differ
+  TdxDxe                               old   30446 new   30446  44 bytes differ
+  Timer                                old   14528 new   14528  44 bytes differ
+  WatchdogTimer                        old   14080 new   14080  44 bytes differ
+  EmuVariableFvbRuntimeDxe             old   36910 new   36910  46 bytes differ
+  TrEEAcpi                             old   18774 new   18774  48 bytes differ
+  PvUefiPei                            old  112124 new  112124  77 bytes differ
+  PvUefiRuntimeDxe                     old  135214 new  135214  77 bytes differ
+  StatusCodeHandlerPei                 old   15740 new   15740  3109 bytes differ
+  BootGraphicsResourceTableDxe         old   17226 new   17226  3173 bytes differ
+  StatusCodeHandlerRuntimeDxe          old   32832 new   32832  3328 bytes differ
+  SioBusDxe                            old   19274 new   19274  3906 bytes differ
+  CapsuleRuntimeDxe                    old   32832 new   32832  3957 bytes differ
+  GSetup                               old   26250 new   26250  4038 bytes differ
+  PcRtc                                old   41042 new   41042  4210 bytes differ
+  DiskIoDxe                            old   25482 new   25482  4507 bytes differ
+  VirtioPciDeviceDxe                   old   18634 new   18634  4618 bytes differ
+  SataController                       old   19658 new   19658  6109 bytes differ
+  S3Resume2Pei                         old   27068 new   27068  6296 bytes differ
+  ReportStatusCodeRouterRuntimeDxe     old   36910 new   36910  6427 bytes differ
+  SmbiosPlatformDxe                    old   25380 new   25380  7302 bytes differ
+  RuntimeDxe                           old   36910 new   36910  7530 bytes differ
+  Tcg2PlatformDxe                      old   22208 new   22208  7618 bytes differ
+  AmdSevDxe                            old  123438 new  123438  7962 bytes differ
+  IoMmuDxe                             old   37294 new   37294  8203 bytes differ
+  QemuKernelLoaderFsDxe                old   26980 new   26980  8260 bytes differ
+  TerminalDxe                          old   40010 new   40010  8873 bytes differ
+  UsbMassStorageDxe                    old   29898 new   29898  9485 bytes differ
+  Ps2KeyboardDxe                       old   32586 new   32586  9574 bytes differ
+  Tcg2PlatformPei                      old   27518 new   27518  9913 bytes differ
+  TdTcg2Dxe                            old   53586 new   53586  10489 bytes differ
+  S3SaveStateDxe                       old   35438 new   35438  10584 bytes differ
+  Udp4Dxe                              old   44362 new   44362  11871 bytes differ
+  QemuRamfbDxe                         old   29652 new   29652  11950 bytes differ
+  PcdDxe                               old   32372 new   32372  12481 bytes differ
+  QemuVideoDxe                         old   36746 new   36746  12492 bytes differ
+  PcdPeim                              old   27320 new   27320  12529 bytes differ
+  UsbKbDxe                             old   33802 new   33802  12568 bytes differ
+  PlatformDxe                          old  130504 new  130504  12612 bytes differ
+  PciHotPlugInitDxe                    old   29358 new   29358  12942 bytes differ
+  VlanConfigDxe                        old   36682 new   36682  13527 bytes differ
+  AtaBusDxe                            old   35466 new   35466  13666 bytes differ
+  EbcDxe                               old   30684 new   30684  14101 bytes differ
+  AcpiTableDxe                         old   38510 new   38510  15210 bytes differ
+  VirtioGpuDxe                         old   30922 new   30922  15262 bytes differ
+  DxeIpl                               old   31168 new   31168  15530 bytes differ
+  SmbiosDxe                            old   34708 new   34708  15795 bytes differ
+  FaultTolerantWriteDxe                old   30994 new   30994  16022 bytes differ
+  DriverHealthManagerDxe               old   32630 new   32630  16358 bytes differ
+  BiosVideoDxe                         old   31754 new   31754  16875 bytes differ
+  FvbServicesRuntimeDxe                old   53294 new   53294  17357 bytes differ
+  SnpDxe                               old   34954 new   34954  17583 bytes differ
+  PartitionDxe                         old   32650 new   32650  17857 bytes differ
+  TpmMmioSevDecryptPei                 old   23486 new   23486  18245 bytes differ
+  Mtftp4Dxe                            old   45194 new   45194  20143 bytes differ
+  UhciDxe                              old   36746 new   36746  20473 bytes differ
+  VirtioNetDxe                         old   38790 new   38790  20573 bytes differ
+  UsbBusDxe                            old   46538 new   46538  21623 bytes differ
+  Dhcp4Dxe                             old   50506 new   50506  28027 bytes differ
+  VirtioFsDxe                          old   43146 new   43146  28030 bytes differ
+  Fat                                  old   48458 new   48458  28063 bytes differ
+  RamDiskDxe                           old   53426 new   53426  28978 bytes differ
+  QemuFwCfgAcpiPlatform                old   48100 new   48100  30335 bytes differ
+  MnpDxe                               old   50762 new   50762  30477 bytes differ
+  AtaAtapiPassThruDxe                  old   57738 new   57738  37651 bytes differ
+  DevicePathDxe                        old   52236 new   52236  38110 bytes differ
+  CpuMpPei                             old   54142 new   54142  39823 bytes differ
+  XhciDxe                              old   63114 new   63114  44144 bytes differ
+  PeiCore                              old   67842 new   67842  44326 bytes differ
+  PciBusDxe                            old   72394 new   72394  48981 bytes differ
+  SecMain                              old   81282 new   81282  60262 bytes differ
+  1547b4f3                             old  131072 new  131072  61946 bytes differ
+  CpuDxe                               old  109184 new  109184  65156 bytes differ
+  CpuMpPei                             old   81918 new   81918  67085 bytes differ
+  Tcg2Pei                              old  181760 new  181760  67830 bytes differ
+  PlatformPei                          old  175612 new  175612  69482 bytes differ
+  Ip4Dxe                               old   97030 new   97030  70940 bytes differ
+  BootScriptExecutorDxe                old  112192 new  112192  73521 bytes differ
+  CpuDxe                               old  140518 new  140518  90874 bytes differ
+  Shell                                old  933386 new  933386  454513 bytes differ

@@ -12,7 +12,8 @@ import (
 )
 
 // TestGCPReleaseIsTheVerifiers: release.json's gcp section, built from dstack's tarball, names the verifier's Google
-// sets for every shape, with RTMR1 and RTMR2 the image gives (skips without TACY_DSTACK_GCP_SRC).
+// sets for every shape (one per pinned firmware build: every verifier Google set), with RTMR1 and RTMR2 the image
+// gives (skips without TACY_DSTACK_GCP_SRC).
 func TestGCPReleaseIsTheVerifiers(t *testing.T) {
 	src := os.Getenv("TACY_DSTACK_GCP_SRC")
 	if src == "" {
@@ -22,8 +23,8 @@ func TestGCPReleaseIsTheVerifiers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.BootSets) != len(gcpShapes) || r.Schema != GCPSchema {
-		t.Fatalf("%d sets", len(r.BootSets))
+	if len(r.BootSets) != len(verifier.GCPBootMeasurements) || r.Schema != GCPSchema {
+		t.Fatalf("%d sets, the verifier pins %d", len(r.BootSets), len(verifier.GCPBootMeasurements))
 	}
 	for _, s := range r.BootSets {
 		if s.RTMR1 != r.Guest.Boot.RTMR1 || s.RTMR2 != r.Guest.Boot.RTMR2 || len(s.Zones) == 0 || s.BootDiskType == "" {

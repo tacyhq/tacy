@@ -85,7 +85,7 @@ func (s *server) connList(w http.ResponseWriter, r *http.Request) {
 	if !readCall(w, r, 8<<10, &req) {
 		return
 	}
-	who, ok := s.callWho(w, runauth.ConnListLabel, &req)
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ConnListLabel, &req)
 	if !ok {
 		return
 	}
@@ -138,7 +138,7 @@ func (s *server) connTest(w http.ResponseWriter, r *http.Request) {
 		failDetail(w, 400, "bad_request", "connection must be email, with its sealed box")
 		return
 	}
-	who, ok := s.callWho(w, runauth.ConnTestLabel, &req.Where, req.Connection, BoxDigest(req.Sealed))
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ConnTestLabel, &req.Where, req.Connection, BoxDigest(req.Sealed))
 	if !ok {
 		return
 	}
@@ -184,7 +184,7 @@ func (s *server) connRemove(w http.ResponseWriter, r *http.Request) {
 		failDetail(w, 400, "bad_request", "connection must be email")
 		return
 	}
-	who, ok := s.callWho(w, runauth.ConnRemoveLabel, &req.Where, req.Connection)
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ConnRemoveLabel, &req.Where, req.Connection)
 	if !ok {
 		return
 	}
@@ -283,7 +283,7 @@ func (s *server) connForget(w http.ResponseWriter, r *http.Request) {
 		if h != nil {
 			key, _ = identity.ParseKey(h.Key)
 		}
-		if key == nil || !ed25519.Verify(key, connForgetMessage(f.Space, f.Identity, f.SignedAt), f.Sig) {
+		if key == nil || runauth.CheckHolderKey(f.Space, key) != nil || !ed25519.Verify(key, connForgetMessage(f.Space, f.Identity, f.SignedAt), f.Sig) {
 			refused++
 			continue
 		}

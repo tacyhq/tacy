@@ -71,6 +71,12 @@ func (d *deadQueue) SetTaint(id, by string) error {
 func (d *deadQueue) AddSteer(id string, st harness.Steer) error {
 	return cmpErr(d.w(), func() error { return d.Store.AddSteer(id, st) })
 }
+func (d *deadQueue) SetParked(id string, parked bool) error {
+	return cmpErr(d.w(), func() error { return d.Store.SetParked(id, parked) })
+}
+func (d *deadQueue) SetCancelled(id string) error {
+	return cmpErr(d.w(), func() error { return d.Store.SetCancelled(id) })
+}
 func (d *deadQueue) EndTask(id string, o harness.Outcome) error {
 	return cmpErr(d.w(), func() error { return d.Store.EndTask(id, o) })
 }
@@ -126,6 +132,9 @@ func (h holdSearch) Hold(_ *harness.TaskInfo, _ string, req any) string {
 // see what its start does with it.
 var bootTemporaryKeep time.Duration
 
+// bootParkAfter is the runtime's ParkAfter a booted process starts with (0: the default, longer than these tests).
+var bootParkAfter time.Duration
+
 // bootTasks starts an agentd process on the queue at path, taking up what an earlier one left there.
 func bootTasks(t *testing.T, path string, model http.Handler, fs *fakeSearch, hold bool) *taskProc {
 	t.Helper()
@@ -156,6 +165,7 @@ func bootTasksOn(t *testing.T, q harness.Store, boot string, model http.Handler,
 		rg = holdSearch{g}
 	}
 	rt := newRuntime(rg, dq, lim)
+	rt.ParkAfter = bootParkAfter
 	ids, err := rt.Restore()
 	if err != nil {
 		t.Fatal(err)
@@ -894,8 +904,9 @@ func TestTasksTemporaryChatKeptAnHour(t *testing.T) {
 	const keep = 300 * time.Millisecond
 	path := filepath.Join(t.TempDir(), "queue.db")
 	m := newStepModel(t, "block", "block", pText("followed"), pText("normal"), pText("ended"))
+	bootTemporaryKeep = keep // set before the process starts: its goroutines read it
+	t.Cleanup(func() { bootTemporaryKeep = 0 })
 	p := bootTasks(t, path, m, &fakeSearch{}, false)
-	p.s.tasks().TemporaryKeep = keep
 	tmp := p.conn(t, tasksUser)
 	tmp.Temporary = true
 	plain := p.conn(t, tasksUser)
@@ -971,8 +982,13 @@ func TestTasksTemporaryChatKeptAnHour(t *testing.T) {
 	}
 
 	// After a restart (no timers), Prune deletes an ended temporary task an hour after its end (nobody collected it),
-	// and keeps a normal one its day.
-	p.s.tasks().TemporaryKeep = time.Hour
+	// and keeps a normal one its day. The new process keeps them the default hour.
+	p.kill()
+	bootTemporaryKeep = 0
+	p = bootTasks(t, path, m, &fakeSearch{}, false)
+	tmp = p.conn(t, tasksUser)
+	tmp.Temporary = true
+	plain = p.conn(t, tasksUser)
 	d, err := tmp.StartTask(context.Background(), req, "t-3")
 	if err != nil {
 		t.Fatal(err)

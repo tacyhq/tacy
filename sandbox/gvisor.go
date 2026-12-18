@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // The gVisor release the agent VM runs: Google's release build for x86_64, pinned by the tarball's SHA-256 and each
@@ -46,6 +47,55 @@ func CheckGVisor(dir string) error {
 		}
 	}
 	return nil
+}
+
+// CheckBrainRoot checks the brain's root as runnerd takes it from its image (the per-task sandbox design §3): a directory holding only
+// the brain binary ("brain", sum its pin), both owned by root and writable by no one else, so nothing running as the
+// runner's uid (runnerd, runsc, a process that left gVisor) can change what a later brain runs. The image is mounted
+// read-only too (compose: read_only).
+func CheckBrainRoot(dir, sum string) error { return checkRoot(dir, sum, 0) }
+
+// checkRoot is CheckBrainRoot with the owner as a parameter (tests can't make root's files).
+func checkRoot(dir, sum string, owner uint32) error {
+	owned := func(p string, want os.FileMode) error {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		switch {
+		case !ok:
+			return fmt.Errorf("%s: no owner", p)
+		case fi.Mode().Type() != want:
+			return fmt.Errorf("%s: type %v, want %v", p, fi.Mode().Type(), want)
+		case st.Uid != owner:
+			return fmt.Errorf("%s: owned by uid %d, want %d", p, st.Uid, owner)
+		case fi.Mode().Perm()&0o022 != 0:
+			return fmt.Errorf("%s: mode %v: writable by group or others", p, fi.Mode().Perm())
+		case fi.Mode().Perm()&0o005 != 0o005:
+			return fmt.Errorf("%s: mode %v: others must read and execute it (the sandbox's user)", p, fi.Mode().Perm())
+		}
+		return nil
+	}
+	if err := owned(dir, os.ModeDir); err != nil {
+		return fmt.Errorf("brain root: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("brain root: %w", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "brain" {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return fmt.Errorf("brain root: %s holds %q, want only brain", dir, names)
+	}
+	bin := filepath.Join(dir, "brain")
+	if err := owned(bin, 0); err != nil {
+		return fmt.Errorf("brain root: %w", err)
+	}
+	return CheckSHA256(bin, sum)
 }
 
 // CheckSHA256 checks a file's SHA-256.

@@ -19,7 +19,7 @@ func sealedSchedEnv(t *testing.T, b *booted, me *runauth.Asker, replies ...strin
 	e.mustPost(e.policy(1, nil), e.heartbeat())
 	s := e.s
 	side := b.kept.side
-	dir := &trigger.HolderDirectory{Firm: "f_chat", Store: side}
+	dir := &trigger.HolderDirectory{Firm: "f_chat", Store: side, Check: runauth.CheckHolderKey}
 	s.dir, s.holders, s.results, s.memory = dir, side, side, side
 	s.triggers = trigger.New(trigger.Config{Firm: "f_chat", Dir: dir, Store: side, IDKey: b.idKey, Trusted: s.safety.OperatorTime,
 		Collect: side})

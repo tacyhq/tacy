@@ -140,17 +140,17 @@ func TestRunAuthRefusals(t *testing.T) {
 	for _, c := range cases {
 		r := good()
 		c.edit(&r)
-		if code, body := postRun(e.s, r, ""); code != 400 || !strings.Contains(body, c.want) {
+		if code, body := postRun(e.s, r, tasksUser); code != 400 || !strings.Contains(body, c.want) {
 			t.Errorf("%s: %d %s (want 400 naming %q)", c.name, code, body, c.want)
 		}
 	}
 	// A good one runs once; the same request again (the relay replaying it) is refused, and so is the replay of a
 	// request that was refused for its budget or its stop (the nonce is spent at the door).
 	r := good()
-	if code, body := postRun(e.s, r, ""); code != 200 || !strings.Contains(body, `"done"`) {
+	if code, body := postRun(e.s, r, tasksUser); code != 200 || !strings.Contains(body, `"done"`) {
 		t.Fatalf("good run: %d %s", code, body)
 	}
-	if code, body := postRun(e.s, r, ""); code != 400 || !strings.Contains(body, "replayed") {
+	if code, body := postRun(e.s, r, tasksUser); code != 400 || !strings.Contains(body, "replayed") {
 		t.Fatalf("replay: %d %s", code, body)
 	}
 	// Nothing was recorded for any refused request: the one chain holds the good run's start and end.
@@ -220,9 +220,10 @@ func TestRunAuthRecordsInTheSpaceChain(t *testing.T) {
 	}
 }
 
-// The shared chat VM's member budget is the relay's per-user tag: one person's runs in many new spaces, in parallel,
+// The shared chat VM's member budget is the relay's per-user tag: one person's runs in several new spaces, in parallel,
 // share one member day; another person still has theirs. This is what closes "every chat user shares s_chat, so one
-// user can use up the day for everyone".
+// user can use up the day for everyone". Since the per-task sandbox design §4 a tag makes at most runauth.MaxNewPins new spaces a day, so
+// a fourth new space is refused before its run, whatever the budget.
 func TestRunAuthMemberBudgetAcrossSpaces(t *testing.T) {
 	// Each reply reports 40,000 prompt tokens: what the member's day counts once the call ends.
 	big := `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}` +
@@ -239,8 +240,7 @@ func TestRunAuthMemberBudgetAcrossSpaces(t *testing.T) {
 		p.Budget.VM = safety.Limits{Tokens: 200_000}
 	}), e.heartbeat())
 	vm := e.vmKey.PublicKey().Bytes()
-	run := func(user string) (ok bool, code string) {
-		a, _ := runauth.NewAsker() // a brand-new personal space (and identity) every time
+	run := func(user string, a *runauth.Asker) (ok bool, code string) {
 		r := proto.RunRequest{Permissions: guard.AllowAll(), Messages: user1("hi"), MaxSteps: 1}
 		if err := a.Authorize(&r, vm); err != nil {
 			t.Fatal(err)
@@ -269,13 +269,19 @@ func TestRunAuthMemberBudgetAcrossSpaces(t *testing.T) {
 		return true, ""
 	}
 	alice := strings.Repeat("a", 32)
+	// Alice's new spaces, each a brand-new personal space and identity: as many as her tag may start today.
+	var spaces []*runauth.Asker
+	for range runauth.MaxNewPins {
+		a, _ := runauth.NewAsker()
+		spaces = append(spaces, a)
+	}
 	var ok atomic.Int32
 	var wg sync.WaitGroup
-	for range 8 {
+	for i := range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if done, code := run(alice); done {
+			if done, code := run(alice, spaces[i%len(spaces)]); done {
 				ok.Add(1)
 			} else if code != safety.CodeBudgetExceeded {
 				t.Errorf("refused with %q", code)
@@ -284,13 +290,23 @@ func TestRunAuthMemberBudgetAcrossSpaces(t *testing.T) {
 	}
 	wg.Wait()
 	if n := ok.Load(); n < 1 || n > 3 {
-		t.Fatalf("alice ran %d runs in 8 new spaces, her day fits 3", n)
+		t.Fatalf("alice ran %d runs in %d new spaces, her day fits 3", n, len(spaces))
 	}
-	if done, code := run(alice); done || code != safety.CodeBudgetExceeded {
-		t.Fatal("a new space gave alice a new budget")
+	if done, code := run(alice, spaces[0]); done || code != safety.CodeBudgetExceeded {
+		t.Fatal("alice ran past her day")
+	}
+	// A fourth new space: refused at the door (the new-space cap), so it can't bring a new budget either.
+	extra, _ := runauth.NewAsker()
+	r := proto.RunRequest{Permissions: guard.AllowAll(), Messages: user1("hi"), MaxSteps: 1}
+	if err := extra.Authorize(&r, vm); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := postRun(e.s, r, alice); code != 429 || !strings.Contains(body, "too_many_spaces") { // go-live review v0.24.0 L5: as at the schedule doors
+		t.Fatalf("a fourth new space for alice: %d %s", code, body)
 	}
 	bob := strings.Repeat("b", 32)
-	if done, _ := run(bob); !done {
+	b, _ := runauth.NewAsker()
+	if done, _ := run(bob, b); !done {
 		t.Fatal("alice used up bob's day")
 	}
 }

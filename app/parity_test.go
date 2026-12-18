@@ -219,7 +219,7 @@ func runParity(t *testing.T, s *server, req proto.RunRequest) []proto.Event {
 	w := httptest.NewRecorder()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	s.run(w, r.WithContext(ctx))
+	s.run(w, r.WithContext(withUser(ctx, randomHex(16)))) // the relay's tag, as runGuard puts it in the context
 	var evs []proto.Event
 	sc := bufio.NewScanner(w.Body)
 	sc.Buffer(make([]byte, 1<<20), 8<<20)

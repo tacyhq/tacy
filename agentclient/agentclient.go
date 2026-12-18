@@ -165,6 +165,23 @@ func New(base, relayKey string, key []byte) (*Conn, error) {
 	return &Conn{Base: strings.TrimSuffix(base, "/"), Relay: rt, Asker: a, key: key, http: &http.Client{Transport: tr}}, nil
 }
 
+// Rekey points c at another attested agentd key, keeping its user, asker (space and identity) and relay key: what a
+// client does after agentd restarted with a new key (test tools: cmd/e2e after its own kills; a browser verifies
+// again on the key mismatch).
+func (c *Conn) Rekey(key []byte) error {
+	id, err := ehbpidentity.FromPublicKeyBytes(key)
+	if err != nil {
+		return err
+	}
+	rt := &relay.Transport{VMKey: key, Key: c.Relay.Key, Base: c.Relay.Base, Now: c.Relay.Now, Sent: c.Relay.Sent}
+	tr, err := ehbpclient.NewTransportWithIdentity(id, ehbpclient.WithHTTPClient(&http.Client{Transport: rt}))
+	if err != nil {
+		return err
+	}
+	c.Relay, c.key, c.http = rt, key, &http.Client{Transport: tr}
+	return nil
+}
+
 // Plain is a client for the relay's own plaintext calls (GET /tasks/open, POST /schedules/handoff …): each in a
 // signed envelope like the encrypted ones, its body not encrypted inside.
 func (c *Conn) Plain() *http.Client { return &http.Client{Transport: c.Relay} }

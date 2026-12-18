@@ -107,19 +107,19 @@ func TestResealGoldenVectors(t *testing.T) {
 	pins := &runauth.MemPins{}
 	now := time.Now()
 	oldWho := runauth.Who{Space: v.Space, Seal: v.Old.Seal, Identity: v.Identity.ID, Key: v.Identity.Key}
-	if err := runauth.CheckPin(pins, oldWho, now); err != nil {
+	if err := runauth.CheckPin(pins, oldWho, tasksUser, now); err != nil {
 		t.Fatal(err) // the old key, pinned on first use (before the rotation)
 	}
-	if err := runauth.CheckPin(pins, whos["forward"], now); !errors.Is(err, runauth.ErrSealPinned) {
+	if err := runauth.CheckPin(pins, whos["forward"], tasksUser, now); !errors.Is(err, runauth.ErrSealPinned) {
 		t.Fatalf("the new key before the move: %v", err)
 	}
 	if err := pins.RepinSeal(v.Space, fwd.OldSeal, whos["forward"].Seal, now); err != nil {
 		t.Fatalf("forward: %v", err)
 	}
-	if err := runauth.CheckPin(pins, oldWho, now); !errors.Is(err, runauth.ErrSealPinned) {
+	if err := runauth.CheckPin(pins, oldWho, tasksUser, now); !errors.Is(err, runauth.ErrSealPinned) {
 		t.Fatalf("the old key after the move: %v", err)
 	}
-	if err := runauth.CheckPin(pins, whos["forward"], now); err != nil {
+	if err := runauth.CheckPin(pins, whos["forward"], tasksUser, now); err != nil {
 		t.Fatalf("the new key after the move: %v", err)
 	}
 	if err := pins.RepinSeal(v.Space, fwd.OldSeal, whos["forward"].Seal, now); !errors.Is(err, runauth.ErrSealPinned) {
@@ -128,7 +128,7 @@ func TestResealGoldenVectors(t *testing.T) {
 	if err := pins.RepinSeal(v.Space, back.OldSeal, whos["back"].Seal, now); err != nil {
 		t.Fatalf("back: %v", err)
 	}
-	if err := runauth.CheckPin(pins, oldWho, now); err != nil {
+	if err := runauth.CheckPin(pins, oldWho, tasksUser, now); err != nil {
 		t.Fatalf("the old key after the move back: %v", err)
 	}
 }

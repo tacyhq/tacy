@@ -1,0 +1,43 @@
+{
+  "format": "tacy-golden-crypto-vectors",
+  "note": "Personal space ids that commit to their owner (the per-task sandbox design §5): s_ ‖ base32(the 15-bit tag 'tcy' ‖ the first 113 bits of SHA-256(label ‖ 0x00 ‖ the identity's raw Ed25519 public key)). 'other' is a tag-prefixed id no vector's identity makes (refused for each of them); 'untagged' are ids the tagged-id rule leaves alone. Made once with node:crypto and BigInt (scripts/gen-golden-v2-space-id-vectors.mjs); never regenerate.",
+  "constants": {
+    "labels": {
+      "spaceId": "tacy/v2/space-id"
+    },
+    "tag": "tcy",
+    "separator": "\u0000"
+  },
+  "vectors": [
+    {
+      "seed": "7373737373737373737373737373737373737373737373737373737373737373",
+      "identity_key": "ed25519:/sFChnP2r+iSZLOAc0SuiyadElpQOFUgJofbWnEoV58=",
+      "hash": "cc29679c0152e7d2a1265902300710fec7643e8b3d17b753b91a6aa76832995f",
+      "space": "s_tcyzquwphabklt5fijglebdaby"
+    },
+    {
+      "seed": "0101010101010101010101010101010101010101010101010101010101010101",
+      "identity_key": "ed25519:iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+      "hash": "85309e9403d0fda89deb13f99f6a6d0982da3eb21c0fb1efbcf7013d79320fad",
+      "space": "s_tcyquyj5fad2d62rhplcp4z62q"
+    },
+    {
+      "seed": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "identity_key": "ed25519:KeWDOpFaZCmk46eUhHXDOO9Dbrgr6JyS8FlwRAPbnVU=",
+      "hash": "e2a962363eeae57b3dfee7626937cb16ed9547891d9a18cc77db2645b2ad5417",
+      "space": "s_tcy4kuwenr65lsxwpp645rgsn4"
+    },
+    {
+      "seed": "fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe",
+      "identity_key": "ed25519:yph/emzYY0JGQdRQDcfeupeCUz7gccXwC8MAvIVFJDc=",
+      "hash": "449d878bedea5d2aa2b06125202db0b61c5acdc27309af4eb79d4bbb08b7d932",
+      "space": "s_tcyisoypc7n5josvivqmessalm"
+    }
+  ],
+  "other": "s_tcyaaaaaaaaaaaaaaaaaaaaaaa",
+  "untagged": [
+    "s_aebagbafaydqqcikbmga2dqpca",
+    "s_tcxzzzzzzzzzzzzzzzzzzzzzzy",
+    "s_tdaaaaaaaaaaaaaaaaaaaaaaaa"
+  ]
+}

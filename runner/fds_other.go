@@ -3,7 +3,6 @@
 package runner
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -25,8 +24,4 @@ func checkSocket(f *os.File) error {
 		return fmt.Errorf("not a stream socket")
 	}
 	return nil
-}
-
-func checkPeer(syscall.Conn, int) error {
-	return errors.New("the peer uid check needs linux; use uid -1")
 }

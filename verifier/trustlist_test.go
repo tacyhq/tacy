@@ -205,9 +205,9 @@ func TestKMSID(t *testing.T) {
 	id := safety.KeyString(kms.Public().(ed25519.PublicKey))
 	withKMS := func(args string) []byte {
 		c := string(composeNoKMS(t))
-		i := strings.Index(c, `"-runner-socket", "/run/tacy/runner/runner.sock"`) // agentd's command
+		i := strings.Index(c, `"-runners", "28"`) // agentd's command
 		if i < 0 {
-			t.Fatal("agentd's -runner-socket not in compose.yaml")
+			t.Fatal("agentd's -runners not in compose.yaml")
 		}
 		return []byte(c[:i] + args + c[i:])
 	}

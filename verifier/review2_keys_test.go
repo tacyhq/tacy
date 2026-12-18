@@ -141,19 +141,21 @@ func TestReview2HugeSeqRefused(t *testing.T) {
 	}
 }
 
-// L1: a Google machine certificate doesn't count at a client while platform dstack-gcp is still pending.
+// L1: a Google machine certificate doesn't count at a client while platform dstack-gcp is still pending (from
+// generation 4, only on a device that took a list without it: TestTrustDelayGCPReturn).
 func TestReview2GoogleCertWaitsForPlatform(t *testing.T) {
 	admin, kms := testAdmin(t), testKMS(t)
 	c5 := signCert(t, kms, phalaDoc(prod5PPID, "phala prod5", listNow.Add(-48*time.Hour)))
 	g := safety.MachineDoc{Type: safety.MachineType, Platform: safety.PlatformDstack, Host: safety.MachineHostGoogle,
 		Mode: safety.MachineModePPID, PPID: strings.Repeat("ab", 16), FMSPC: "00906ed50000", Label: "gcp host", IssuedAt: listNow.Add(-48 * time.Hour)}
 	gc := signCert(t, kms, g)
+	var s TrustState
+	before := s.Take(signedList(t, admin, listWithMachines(t, 4, []safety.SignedMachineCert{c5}, nil)), 0, listNow)
 	l := listWithMachines(t, 5, []safety.SignedMachineCert{c5, gc}, nil)
 	l.Platforms = []string{"dstack", PlatformDstackGCP}
-	var s TrustState
-	i := s.Take(signedList(t, admin, l), 0, listNow)
-	if !i.OK {
-		t.Fatal(i.Error)
+	i := s.TakeSeen(signedList(t, admin, l), 0, listNow, []byte(before.Seen))
+	if !i.OK || len(i.Pending) != 1 || i.Pending[0].Item != safety.TrustItemGCP {
+		t.Fatalf("dstack-gcp should be pending: %+v", i)
 	}
 	p, _ := s.Apply(Policy{}, listNow)
 	if _, err := p.Machines.Match(g.PPID, g.FMSPC); err == nil {

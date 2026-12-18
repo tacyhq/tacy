@@ -239,6 +239,112 @@ func Run(t *testing.T, open func(t *testing.T) harness.Store, reopen func(t *tes
 			t.Fatalf("a deleted task's mark: %v", ids)
 		}
 	})
+	// The parked mark (the per-task sandbox design §4): kept across a reopen (a restarted runtime keeps the task parked), only on an open
+	// task, and gone with its end or its deletion.
+	t.Run("parked", func(t *testing.T) {
+		s := open(t)
+		for _, id := range []string{"t1", "t2", "t3", "t4"} {
+			must(t, s.AddTask(id, jsontext.Value(`{}`), nil))
+		}
+		must(t, s.SetParked("t1", true))
+		must(t, s.SetParked("t1", true)) // twice: one mark
+		must(t, s.SetParked("t2", true))
+		must(t, s.SetParked("t2", false))
+		must(t, s.SetParked("t3", true))
+		must(t, s.SetParked("t4", true))
+		must(t, s.SetParked("t9", true)) // unknown: nothing
+		if reopen != nil {
+			s = reopen(t, s)
+		}
+		parked := func() map[string]bool {
+			t.Helper()
+			open, err := s.OpenTasks()
+			must(t, err)
+			m := map[string]bool{}
+			for _, o := range open {
+				if o.Parked {
+					m[o.ID] = true
+				}
+			}
+			return m
+		}
+		if p := parked(); len(p) != 3 || !p["t1"] || !p["t3"] || !p["t4"] {
+			t.Fatalf("parked %v, want t1, t3 and t4", p)
+		}
+		if t1, _ := s.Task("t1"); t1 == nil || !t1.Parked {
+			t.Fatalf("t1 %+v", t1)
+		}
+		must(t, s.EndTask("t3", harness.Outcome{State: harness.OutcomeCancelled}))
+		must(t, s.DeleteTask("t4"))
+		must(t, s.SetParked("t3", true)) // ended: no mark
+		if reopen != nil {
+			s = reopen(t, s)
+		}
+		if p := parked(); len(p) != 1 || !p["t1"] {
+			t.Fatalf("parked after an end and a delete %v, want t1", p)
+		}
+		if t3, _ := s.Task("t3"); t3 == nil || t3.Parked {
+			t.Fatalf("an ended task is parked: %+v", t3)
+		}
+		must(t, s.AddTask("t4", jsontext.Value(`{}`), nil)) // the id again: not parked
+		if p := parked(); p["t4"] {
+			t.Fatal("a deleted task's mark came back with its id")
+		}
+	})
+	// The cancel's mark (the per-task sandbox design slice 7): stored while a brain has the grace to send done, kept across a reopen (a
+	// restarted runtime ends the task), only on an open task, and gone with its end or its deletion.
+	t.Run("cancelled", func(t *testing.T) {
+		s := open(t)
+		for _, id := range []string{"t1", "t2", "t3", "t4"} {
+			must(t, s.AddTask(id, jsontext.Value(`{}`), nil))
+		}
+		must(t, s.SetCancelled("t1"))
+		must(t, s.SetCancelled("t1")) // twice: one mark
+		must(t, s.SetCancelled("t3"))
+		must(t, s.SetCancelled("t4"))
+		must(t, s.SetCancelled("t9")) // unknown: nothing
+		must(t, s.SetParked("t2", true))
+		if reopen != nil {
+			s = reopen(t, s)
+		}
+		marked := func() map[string]bool {
+			t.Helper()
+			open, err := s.OpenTasks()
+			must(t, err)
+			m := map[string]bool{}
+			for _, o := range open {
+				if o.Cancelled {
+					m[o.ID] = true
+				}
+			}
+			return m
+		}
+		if c := marked(); len(c) != 3 || !c["t1"] || !c["t3"] || !c["t4"] {
+			t.Fatalf("cancelled %v, want t1, t3 and t4", c)
+		}
+		if t1, _ := s.Task("t1"); t1 == nil || !t1.Cancelled || t1.Parked {
+			t.Fatalf("t1 %+v", t1)
+		}
+		if t2, _ := s.Task("t2"); t2 == nil || t2.Cancelled || !t2.Parked {
+			t.Fatalf("t2 %+v: the marks are apart", t2)
+		}
+		must(t, s.EndTask("t3", harness.Outcome{State: harness.OutcomeCancelled}))
+		must(t, s.DeleteTask("t4"))
+		must(t, s.SetCancelled("t3")) // ended: no mark
+		if reopen != nil {
+			s = reopen(t, s)
+		}
+		if c := marked(); len(c) != 1 || !c["t1"] {
+			t.Fatalf("cancelled after an end and a delete %v, want t1", c)
+		}
+		if t3, _ := s.Task("t3"); t3 == nil || t3.Cancelled {
+			t.Fatalf("an ended task keeps the mark: %+v", t3)
+		}
+		must(t, s.AddTask("t4", jsontext.Value(`{}`), nil)) // the id again: no mark
+		if c := marked(); c["t4"] {
+			t.Fatal("a deleted task's mark came back with its id")
+		}
+	})
 	t.Run("delete", func(t *testing.T) {
 		s := open(t)
 		must(t, s.AddTask("t1", jsontext.Value(`{}`), nil))

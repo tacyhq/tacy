@@ -21,6 +21,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -55,7 +56,7 @@ const Version = "0.1"
 const (
 	maxCallsPerStep = 4   // tool calls run per step; the model is told the rest were refused (from the old app/agent.go)
 	maxParallel     = 4   // actions in flight per task (Limits.RunTools: the runtime's max_inflight), at most the runtime's max_inflight
-	maxTasks        = 256 // tasks at once on one connection (one brain per space); the runtime sets fewer
+	maxTasks        = 256 // tasks at once on one connection; the runtime gives each brain one task (the per-task sandbox design)
 )
 
 // Run serves tasks on conn until ctx ends or the connection closes.
@@ -70,11 +71,16 @@ func Run(ctx context.Context, conn net.Conn) error {
 	defer stop()
 	lim := c.Welcome().Limits
 	parallel := max(1, min(maxParallel, lim.MaxInflight))
+	served := false
 	for {
 		t, err := c.Accept(ctx)
+		if served && errors.Is(err, io.EOF) {
+			return nil // the runtime closes a brain's connection once its task ended: a normal end
+		}
 		if err != nil {
 			return err
 		}
+		served = true
 		go func() {
 			if d, ok := loop(ctx, t, parallel, maxState(lim)); ok {
 				t.Done(ctx, "done", d) // if this fails the connection is gone: the runtime resumes or ends the task

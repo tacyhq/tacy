@@ -92,6 +92,7 @@ import (
 	"github.com/tacyhq/tacy/proto"
 	"github.com/tacyhq/tacy/queue"
 	"github.com/tacyhq/tacy/relay"
+	"github.com/tacyhq/tacy/runauth"
 	"github.com/tacyhq/tacy/runner"
 	"github.com/tacyhq/tacy/safety"
 	"github.com/tacyhq/tacy/sealstate"
@@ -121,6 +122,9 @@ type server struct {
 	runsDone atomic.Int64  // finished runs (local platform stats only)
 	drain    drainState    // the Worker's drain before a switch (drain.go)
 	load     loadMeter     // GET /load's /proc readings (load.go)
+	// squats is what the cleanup at this process's load found under tagged space ids (dropSpaceSquats), for GET
+	// /load; nil: none ran (a firm's VM, or memory-only state).
+	squats *queue.SpaceSquats
 
 	rec         *activity.Recorder // the runs' activity records (activity.go, docs/24)
 	safety      *safety.State      // signed policies and stop lists agentd verified (step 6, safety.go)
@@ -203,8 +207,9 @@ func chargeHeadersError(r *http.Request) string {
 	return ""
 }
 
-// brainWait is how long a run waits for a brain to be connected before it gives up (a brain restarts in about a
-// second; this covers the first boot, when the brain's container starts right after this one listens).
+// brainWait is how long a run waits for the brain pool to be up before it gives up (waitPool; this covers the first
+// boot, when the runners start beside this process, and the runner set's first dial, runner.MinLife + runner.Redial
+// after this process started).
 const brainWait = 20 * time.Second
 
 // userTagRe: the relay's tag is hex (an HMAC). Anything else is refused rather than used as a key.
@@ -396,7 +401,7 @@ func (s *server) run(w http.ResponseWriter, r *http.Request) {
 			out.stop()
 			return
 		}
-		fail(w, 400, err.Error())
+		verifyFail(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -423,7 +428,7 @@ func (s *server) run(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !s.waitBrain(r.Context(), brainWait) {
+	if !s.waitPool(r.Context(), brainWait) {
 		if r.Context().Err() == nil {
 			emit(proto.Event{Type: "error", Error: "agent_unavailable: the agent VM's brain isn't running. Try again in a minute."})
 			out.done()
@@ -467,19 +472,27 @@ func (s *server) verifyWho(req *proto.RunRequest, user string) error {
 	return nil
 }
 
-// waitBrain reports whether a brain is connected, waiting up to d for one.
-func (s *server) waitBrain(ctx context.Context, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for !s.rt.Connected() {
-		if time.Now().After(deadline) || ctx.Err() != nil {
-			return false
+// waitPool reports whether the brain pool is up, waiting up to d (the per-task sandbox design §4, review 1 L1): a brain is ready (connected
+// with no task), or one said hello meanwhile. A brain serves one task, so a connected brain alone (all of them busy)
+// says nothing about whether this run will get one; the pool makes new ones as tasks take them, so at full load a
+// hello comes within a runner's restart, and none for d means the pool can't start brains (agent_unavailable).
+func (s *server) waitPool(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	mark, _ := s.rt.Hellos()
+	for {
+		changed := s.rt.Changed() // before Hellos: no change between the two is missed
+		if n, idle := s.rt.Hellos(); idle > 0 || n != mark {
+			return true
 		}
 		select {
+		case <-changed:
+		case <-timer.C:
+			return false
 		case <-ctx.Done():
-		case <-time.After(50 * time.Millisecond):
+			return false
 		}
 	}
-	return true
 }
 
 type userKey struct{}
@@ -510,13 +523,21 @@ func main() {
 	unlockSocket := flag.String("unlock-socket", "", "unlockd's socket for agentd: its keys (from the split-key unlock) and its quotes")
 	stateDir := flag.String("state-dir", "", "-state dir (local only): the directory for the sealed snapshots")
 	devStateKey := flag.String("dev-state-key", "", "-state dir (local only): 64 hex, the seed of local lasting keys")
-	runnerSocket := flag.String("runner-socket", "", "runnerd's socket: the brain runs in a gVisor sandbox it starts (required on dstack); empty: the brain in this process (local only)")
+	runnerSocket := flag.String("runner-socket", "", "one runnerd's socket for every brain sandbox (v0.23.x's runner); or -runners; neither: the brains in this process (local only)")
+	maxBrains := flag.Int("brains", 4, "with -runner-socket: brain sandboxes at once, one per task, ready ones and those being destroyed included: at most runnerd's -max")
+	runners := flag.Int("runners", 0, "runner containers, each serving one brain sandbox per container life (the per-task sandbox design §3): their sockets are -runner-dir/runner-NN/runner.sock")
+	runnerDir := flag.String("runner-dir", "/run/tacy", "with -runners: the directory holding runner-00, runner-01, ... (a socket volume each)")
+	runnerUID := flag.Int("runner-uid", 0, "with -runners: runner NN runs as this uid plus NN, checked on each runner socket (required on dstack)")
 	lim := defaultLimits
 	flag.IntVar(&lim.MaxRuns, "max-runs", lim.MaxRuns, "runs at once")
 	flag.IntVar(&lim.MaxQueue, "max-queue", lim.MaxQueue, "runs waiting for a slot")
 	flag.DurationVar(&lim.QueueTimeout, "queue-timeout", lim.QueueTimeout, "longest wait for a slot")
 	flag.IntVar(&lim.UserRuns, "user-runs", lim.UserRuns, "runs at once per user")
 	flag.IntVar(&lim.UserQueue, "user-queue", lim.UserQueue, "runs waiting per user")
+	flag.IntVar(&lim.AccountRuns, "account-runs", lim.AccountRuns, "tasks of one user tag holding a brain at once (/tasks and /run together)")
+	flag.IntVar(&lim.AccountStartsPerMin, "account-starts-per-min", lim.AccountStartsPerMin, "brains given to one user tag's tasks per minute")
+	flag.IntVar(&lim.UnattendedRuns, "unattended-runs", lim.UnattendedRuns, "scheduled runs holding a brain at once, all spaces")
+	flag.IntVar(&lim.UnattendedSpaceRuns, "unattended-space-runs", lim.UnattendedSpaceRuns, "scheduled runs of one space holding a brain at once")
 	flag.IntVar(&lim.RunTools, "run-tools", lim.RunTools, "tool calls at once within a run")
 	flag.IntVar(&lim.UserTools, "user-tools", lim.UserTools, "searches and fetches at once per user")
 	flag.IntVar(&lim.Searches, "searches", lim.Searches, "web searches at once, all users")
@@ -549,7 +570,22 @@ func main() {
 		log.Fatal("-relay-auth-key is required on dstack: nothing but a signed envelope reaches the routes")
 	}
 	if lim.MaxRuns > 256 {
-		log.Fatal("-max-runs is at most 256 (harness/v1 max_tasks)")
+		log.Fatal("-max-runs is at most 256")
+	}
+	if n := runtime.NumCPU(); n < smallMachineCPUs {
+		lim = smallMachineLimits(lim)
+		log.Printf("agentd: %d vCPUs: at most %d tasks at once, %d of them scheduled runs", n, lim.MaxRuns, lim.UnattendedRuns)
+	}
+	if *maxBrains < readyBrains+1 {
+		log.Fatalf("-brains is at least %d: %d ready and one serving a task", readyBrains+1, readyBrains)
+	}
+	switch {
+	case *runners != 0 && *runnerSocket != "":
+		log.Fatal("-runners or -runner-socket, not both")
+	case *runners != 0 && (*runners < readyBrains+1 || *runners > 100):
+		log.Fatalf("-runners is %d to 100: %d ready and one serving a task", readyBrains+1, readyBrains)
+	case *runners != 0 && *runnerUID < 0:
+		log.Fatal("-runner-uid is a uid")
 	}
 	if *memLimit > 0 {
 		debug.SetMemoryLimit(int64(*memLimit) << 20)
@@ -562,8 +598,11 @@ func main() {
 		if *devModel != "" || *devSearch != "" || *devFetchAny || *schedules || *stateDir != "" || *devStateKey != "" {
 			log.Fatal("-dev-*, -schedules and -state-dir flags are for -platform local only")
 		}
-		if *runnerSocket == "" {
-			log.Fatal("-runner-socket is required on dstack: the brain runs in a gVisor sandbox (runnerd)")
+		if *runnerSocket == "" && *runners == 0 {
+			log.Fatal("-runner-socket or -runners is required on dstack: the brain runs in a gVisor sandbox (runnerd)")
+		}
+		if *runners != 0 && *runnerUID == 0 {
+			log.Fatal("-runner-uid is required with -runners on dstack: agentd checks each runner's uid")
 		}
 		if *gatewaySocket == "" {
 			log.Fatal("-gateway-socket is required on dstack: model calls and actions go through gatewayd")
@@ -627,11 +666,19 @@ func main() {
 	default:
 		log.Fatalf("unknown -state %q", *stateMode)
 	}
+	// Tagged space ids (the per-task sandbox design §5): checked on every signed call on the shared VM, never on a firm's.
+	runauth.SetFirmVM(!sf.PersonalSpaces)
 	boot, err := bootState(context.Background(), keys, backend, reg, sf.Firm)
 	if err != nil {
 		log.Fatalf("state: %v", err)
 	}
 	kept := boot.kept
+	var squats *queue.SpaceSquats // GET /load's squat_* (nil: no cleanup on this VM)
+	if sf.PersonalSpaces {
+		if squats, err = dropSpaceSquats(kept.side, dropSquatsAtLoad, log.Printf); err != nil {
+			log.Fatalf("state: %v", err)
+		}
+	}
 	if *tasksDir != "" {
 		if err := kept.useTasksQueue(queue.Tmpfs{Dir: *tasksDir, Started: started}); err != nil {
 			log.Fatalf("tasks: %v", err)
@@ -738,7 +785,10 @@ func main() {
 	var collect trigger.CollectStore
 	if st.PersonalSpaces() && (*schedules || kept.schedules) { // the CVM: off until sealed state (the keys plan Stage C)
 		holders, results, memory, collect = side, side, side, side
-		directory = &trigger.HolderDirectory{Firm: st.Firm(), Store: side}
+		// A holder record under a tagged space id that isn't made from its key (left by a release before the check)
+		// counts as none: its schedules neither load nor fire, while the cleanup at load only reports them (go-live
+		// review v0.24.0 M1).
+		directory = &trigger.HolderDirectory{Firm: st.Firm(), Store: side, Check: runauth.CheckHolderKey}
 	}
 	rg.approvals = &guard.Approvals{Release: rt.Release, Emit: host.Emit, Store: side, IDKey: idKey, OnWait: sg.waiting,
 		Check: approval.Config{Dir: nil, RP: ReleaseRP},
@@ -764,7 +814,7 @@ func main() {
 	s := &server{platform: p, id: id, agent: rg, rt: rt, rec: rec, needKeys: p.Name() != "local" || uk != nil, booted: time.Now().UTC(),
 		sched: newScheduler(lim), lim: lim, quotes: make(chan struct{}, 8), safety: st, gw: gw, safetySlots: make(chan struct{}, 4),
 		host: host, prompts: rg.prompts, dir: directory, approvals: rg.approvals, triggers: engine, holders: holders, results: results,
-		memory: memory, ledger: sg.ledger}
+		memory: memory, ledger: sg.ledger, squats: squats}
 	if uc != nil {
 		s.attester = uc.Attest
 		if s.proof = unlockProofs(boot.signer, uk, id.MarshalPublicKey()); s.proof == nil {
@@ -866,10 +916,16 @@ func main() {
 			}
 		}
 	}()
-	if *runnerSocket == "" {
+	brainsAt := cmp.Or(*runnerSocket, "in process")
+	switch {
+	case *runners > 0:
+		set := runnerSet(*runnerDir, *runners, *runnerUID, started)
+		brainsAt = fmt.Sprintf("%d runners in %s", set.Len(), *runnerDir)
+		go runBrains(ctx, rt, set, set.Len())
+	case *runnerSocket != "":
+		go runBrains(ctx, rt, &runner.Client{Path: *runnerSocket}, *maxBrains)
+	default:
 		go localBrain(ctx, rt)
-	} else {
-		go runBrains(ctx, rt, &runner.Client{Path: *runnerSocket})
 	}
 
 	// Verify Tinfoil's router now, so the first request doesn't wait for it (gatewayd does its own).
@@ -950,7 +1006,7 @@ func main() {
 		log.Fatalf("listen: %v", err)
 	}
 	log.Printf("agent VM listening on %s (platform %s, hpke key %s, relay key set: %v, key service: %v, search %s, brain %s, state %s, limits %+v)",
-		where, p.Name(), id.MarshalPublicKeyHex(), relayKey != nil, uk != nil, searchName, cmp.Or(*runnerSocket, "in process"),
+		where, p.Name(), id.MarshalPublicKeyHex(), relayKey != nil, uk != nil, searchName, brainsAt,
 		*stateMode, lim)
 	log.Fatal(srv.Serve(l))
 }
@@ -968,11 +1024,13 @@ func (s *server) stats(w http.ResponseWriter, r *http.Request) {
 		"cpu_ms": cpu.Milliseconds()})
 }
 
-// newRuntime is the harness/v1 runtime on g and store: as many tasks at once as runs (MaxRuns), as many requests
-// in flight per task as a run's tool calls at once (RunTools; the brain runs that many actions at once).
+// newRuntime is the harness/v1 runtime on g and store: as many tasks holding a brain at once as runs (MaxRuns; one
+// brain per task), within the caps per user tag and for scheduled runs (the per-task sandbox design §4: guard.Limits.Caps, by
+// guard.TaskOwner); as many requests in flight per task as a run's tool calls at once (RunTools; the brain runs that
+// many actions at once). A task waiting on a person gives its brain back after harness.DefaultParkAfter.
 func newRuntime(g harness.Guard, store harness.Store, lim Limits) *harness.Runtime {
 	return &harness.Runtime{Guard: g, Store: store, Info: harness.Info{Name: "tacy-runtime", Version: "0.1"},
-		Limits:   harness.Limits{MaxTasks: lim.MaxRuns, MaxInflight: max(1, lim.RunTools)},
+		MaxStarted: lim.MaxRuns, Caps: lim.Caps(), OwnerOf: guard.TaskOwner, Limits: harness.Limits{MaxInflight: max(1, lim.RunTools)},
 		OnReject: func(err error) { log.Printf("brain frame refused: %v", err) },
 		// An ended task's options keep no content (v0.16.0): its run's input, files and model calls go as it ends.
 		KeepOptions: guard.EndedOptions}
@@ -1023,15 +1081,10 @@ func (p *peerListener) Accept() (net.Conn, error) {
 	}
 }
 
-// localBrain runs the brain in this process over an in-memory connection (-platform local without -brain-socket:
-// development and the load test), started again whenever it stops.
+// localBrain runs the brains in this process over in-memory connections, one per task as in the sandboxes
+// (-platform local without -runner-socket: development and the load test).
 func localBrain(ctx context.Context, rt *harness.Runtime) {
-	for ctx.Err() == nil {
-		rc, bc := net.Pipe()
-		go rt.Serve(ctx, rc)
-		brain.Run(ctx, bc)
-		time.Sleep(100 * time.Millisecond)
-	}
+	harness.LocalBrains(ctx, rt, brain.Run)
 }
 
 // leaseHolder is this boot's writer-lease holder id once known (lease.go), for the relay's saves; "" before.

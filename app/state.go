@@ -167,6 +167,43 @@ func newSealedState(ctx context.Context, st *sealstate.Store) (*agentState, erro
 	return kept, nil
 }
 
+// dropSquatsAtLoad is whether the cleanup at load removes what it finds under tagged space ids that their owner
+// didn't leave (the per-task sandbox design §5), or only counts it for GET /load (squat_*). Off in v0.24.x (code review M1): the first
+// release reports, and a later release turns it on once its reports have been read. Until then a tagged id squatted
+// on v0.23.x (after a rollback, once tagged ids are on) stays refused to its owner (403 seal_mismatch on the
+// squatter's pin) and shows on /load; nothing of the owner's is reachable by the squatter, whose calls under the id are
+// all refused (runauth's check), and whose holder records and pin keep the owner's own schedules and connections out.
+// The squatter's schedules stay stored but don't run: the schedule directory answers a holder record whose key
+// doesn't make the tagged id as none (main.go, trigger.HolderDirectory.Check), so they neither load nor fire (go-live
+// review v0.24.0 M1). Tagged ids stay off at the Worker until no v0.23.x is left as a rollback
+// (the release plan), which is what keeps such squats from being made at all.
+const dropSquatsAtLoad = false
+
+// dropSpaceSquats runs the cleanup (queue.Side.DropSpaceSquats, the per-task sandbox design §5) on the loaded side store, on the shared VM,
+// before anything reads it: with drop it removes what it finds, else it only counts. A memory-only side store starts
+// empty each boot: nothing to find (nil). The counts go to GET /load; none is an id.
+func dropSpaceSquats(side sideStore, drop bool, logf func(string, ...any)) (*queue.SpaceSquats, error) {
+	s, ok := side.(interface {
+		DropSpaceSquats(drop bool) (queue.SpaceSquats, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	n, err := s.DropSpaceSquats(drop)
+	if err != nil {
+		return nil, fmt.Errorf("space ids: %w", err)
+	}
+	if n.Found() > 0 || n.Kept > 0 || n.Seeded > 0 {
+		what := "found (not removed: report only)"
+		if drop {
+			what = "removed"
+		}
+		logf("space ids: %d holder records, %d schedules and %d pins others left under owners' ids %s; %d owners' pins kept, %d seeded",
+			n.Holders, n.Schedules, n.Pins, what, n.Kept, n.Seeded)
+	}
+	return &n, nil
+}
+
 // useTasksQueue puts the task queue in the host tmpfs t names (-tasks-dir; queue.OpenTmpfs refuses a directory that
 // isn't memory or isn't agentd's alone). Call it before the runtime restores the queue.
 func (k *agentState) useTasksQueue(t queue.Tmpfs) error {

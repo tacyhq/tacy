@@ -44,7 +44,7 @@ func (s *Server) logf(format string, args ...any) {
 
 // Serve accepts connections until l closes.
 func (s *Server) Serve(l *net.UnixListener) error {
-	s.once.Do(func() { s.slots = make(chan struct{}, max(1, s.Max)) })
+	s.init()
 	for {
 		c, err := l.AcceptUnix()
 		if err != nil {
@@ -53,6 +53,15 @@ func (s *Server) Serve(l *net.UnixListener) error {
 		go s.conn(c)
 	}
 }
+
+// ServeConn serves one connection that was accepted elsewhere (one-life mode: runnerd's PID 1 accepted it and handed
+// it to its child, life.go) and returns once it is over, its sandbox destroyed.
+func (s *Server) ServeConn(c *net.UnixConn) {
+	s.init()
+	s.conn(c)
+}
+
+func (s *Server) init() { s.once.Do(func() { s.slots = make(chan struct{}, max(1, s.Max)) }) }
 
 func (s *Server) conn(c *net.UnixConn) {
 	defer c.Close()

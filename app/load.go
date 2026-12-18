@@ -28,9 +28,17 @@ import (
 //	 "cpu_pct": 12.5,          TD-wide CPU busy since the previous /load (at most 10 minutes back; null: /proc unreadable)
 //	 "mem_pct": 40.1,          TD-wide memory in use: 1 - MemAvailable/MemTotal (null: unreadable)
 //	 "mem_total_mb": 7936, "cpus": 4, "load1": 0.42,
-//	 "running": 3,             tasks holding a run slot (a brain has them; includes those waiting on a person)
-//	 "waiting": 1,             of those, waiting on a person's decision or answer
+//	 "running": 3,             tasks started and not ended (includes those waiting on a person, parked or not)
+//	 "waiting": 1,             of those, waiting on a person's decision or answer (or on child tasks)
+//	 "parked": 1,              of those, parked: waiting on a person with no brain (the per-task sandbox design §4)
 //	 "queued": 0,              tasks no slot has yet, plus /run requests waiting for a slot
+//	 "sandboxes": 4,           brain sandboxes now: ready ones and those serving a task
+//	 "sandboxes_killed": 0,    since agentd started: sandboxes that ended without an exit code, not by agentd's destroy
+//	 "foreign_frames": 0,      since agentd started: brain frames refused for naming a task their connection doesn't serve
+//	 "store_errors": 0,        since agentd started: cancel, park and un-park marks the task queue couldn't store
+//	 "squat_holders": 0, "squat_schedules": 0, "squat_pins": 0,  what the cleanup at agentd's load found under tagged
+//	                           space ids that their owner didn't leave (the per-task sandbox design §5; 0 on a firm's VM)
+//	 "squats_dropped": 0,      of those, how many it removed (0 while it only reports: dropSquatsAtLoad)
 //	 "slots": 24, "queue_cap": 48,
 //	 "open": 3,                tasks not ended (the idle timer's count)
 //	 "searches": 0, "search_slots": 16,  plain-chat searches in flight here (the agents' searches go through gatewayd)
@@ -39,28 +47,37 @@ import (
 //	 "boot": "3fa1c2…",        12 hex of SHA-256 of the kernel's boot_id: tells two boots apart, says nothing else
 //	 "drained": false, "standby": false}
 type loadAnswer struct {
-	V           int      `json:"v"`
-	CPU         *float64 `json:"cpu_pct"`
-	Mem         *float64 `json:"mem_pct"`
-	MemTotalMB  int64    `json:"mem_total_mb"`
-	CPUs        int      `json:"cpus"`
-	Load1       *float64 `json:"load1"`
-	Running     int      `json:"running"`
-	Waiting     int      `json:"waiting"`
-	Queued      int      `json:"queued"`
-	Slots       int      `json:"slots"`
-	QueueCap    int      `json:"queue_cap"`
-	Open        int      `json:"open"`
-	Searches    int      `json:"searches"`
-	SearchSlots int      `json:"search_slots"`
-	Ended5m     int      `json:"ended_5m"`
-	P50ms       int64    `json:"p50_ms"`
-	P95ms       int64    `json:"p95_ms"`
-	UptimeS     int64    `json:"uptime_s"`
-	AgentdS     int64    `json:"agentd_s"`
-	Boot        string   `json:"boot"`
-	Drained     bool     `json:"drained"`
-	Standby     bool     `json:"standby"`
+	V              int      `json:"v"`
+	CPU            *float64 `json:"cpu_pct"`
+	Mem            *float64 `json:"mem_pct"`
+	MemTotalMB     int64    `json:"mem_total_mb"`
+	CPUs           int      `json:"cpus"`
+	Load1          *float64 `json:"load1"`
+	Running        int      `json:"running"`
+	Waiting        int      `json:"waiting"`
+	Parked         int      `json:"parked"`
+	Queued         int      `json:"queued"`
+	Sandboxes      int      `json:"sandboxes"`
+	Killed         int64    `json:"sandboxes_killed"`
+	Foreign        int      `json:"foreign_frames"`
+	StoreErrors    int      `json:"store_errors"`
+	SquatHolders   int      `json:"squat_holders"`
+	SquatSchedules int      `json:"squat_schedules"`
+	SquatPins      int      `json:"squat_pins"`
+	SquatsDropped  int      `json:"squats_dropped"`
+	Slots          int      `json:"slots"`
+	QueueCap       int      `json:"queue_cap"`
+	Open           int      `json:"open"`
+	Searches       int      `json:"searches"`
+	SearchSlots    int      `json:"search_slots"`
+	Ended5m        int      `json:"ended_5m"`
+	P50ms          int64    `json:"p50_ms"`
+	P95ms          int64    `json:"p95_ms"`
+	UptimeS        int64    `json:"uptime_s"`
+	AgentdS        int64    `json:"agentd_s"`
+	Boot           string   `json:"boot"`
+	Drained        bool     `json:"drained"`
+	Standby        bool     `json:"standby"`
 }
 
 // loadWindow is the window of the task-time percentiles.
@@ -248,9 +265,17 @@ func (s *server) loadNow(now time.Time) loadAnswer {
 	a.Boot = s.load.boot()
 	if s.rt != nil {
 		l := s.rt.Load(loadWindow)
-		a.Running, a.Waiting, a.Queued, a.Ended5m = l.Running, l.Waiting, l.Queued, l.Ended
+		a.Running, a.Waiting, a.Parked, a.Queued, a.Ended5m = l.Running, l.Waiting, l.Parked, l.Queued, l.Ended
 		a.P50ms, a.P95ms = l.P50.Milliseconds(), l.P95.Milliseconds()
+		a.Sandboxes, a.Foreign, a.StoreErrors = l.Brains, l.ForeignFrames, l.StoreErrors
 	}
+	if q := s.squats; q != nil {
+		a.SquatHolders, a.SquatSchedules, a.SquatPins = q.Holders, q.Schedules, q.Pins
+		if q.Dropped {
+			a.SquatsDropped = q.Found()
+		}
+	}
+	a.Killed = sandboxesKilled.Load()
 	if s.sched != nil {
 		_, q := s.sched.stats() // /run requests waiting for a slot (their tasks aren't in the runtime yet)
 		a.Queued += q

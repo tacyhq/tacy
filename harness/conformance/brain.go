@@ -9,9 +9,10 @@
 // test, as does an action that doesn't name the model tool call it carries out.
 //
 // RunRuntime plays a hostile brain against a runtime: malformed and oversize frames, wrong order, an unsupported
-// version, a reused action id, requests for unknown or closed tasks, checkpoint rules, replay after reconnecting, a
-// derived task id started twice, and (on a target that can hold actions) a held action that runs once after its
-// approval and a denied one that never runs.
+// version, a reused action id, one task per connection (a frame naming any other task, existing or not, closes it;
+// the connection closes after done), checkpoint rules, replay after reconnecting, a derived task id started twice,
+// and (on a target that can hold actions) a held action that runs once after its approval and a denied one that
+// never runs.
 package conformance
 
 import (
@@ -588,6 +589,51 @@ func RunBrain(t *testing.T, brain Brain) {
 		}
 		if n := f1.ActionRuns("t1", "mail.send") + f2.ActionRuns("t1", "mail.send"); n != 1 {
 			t.Errorf("mail.send ran %d times, want once", n)
+		}
+		calls := modelCalls(t, e.snapshot(), "t1")
+		if last := calls[len(calls)-1]; toolResult(last, "c1", harness.CodeInterrupted) || toolResult(last, "c1", harness.CodeCancelled) {
+			t.Error("the model was told the held mail was interrupted")
+		}
+		e.clean()
+	})
+
+	// A task waiting on a person gives its brain back (parked, the per-task sandbox design §4): the runtime closes the brain's connection
+	// while its send is held. The brain returns, as for any closed connection. Approved while no brain has the task,
+	// the send goes out at once; a new brain resumes the task from its checkpoint, re-sends the send under the same id,
+	// gets its result from the journal, and finishes. The send ran once and the model never heard it was interrupted.
+	t.Run("parked and resumed in a new brain", func(t *testing.T) {
+		e := newEnv(t, brain)
+		e.f.ParkAfter = 100 * time.Millisecond
+		e.f.Model = harness.Script(harness.Calls(call("c1", "mail.send", `{"to":"client"}`)), harness.Text("sent"))
+		e.f.Holds = map[string]string{"mail.send": harness.WaitApproval}
+		e.launch()
+		e.f.Start("t1", Task("mail.send"))
+		var st harness.TaskStatus
+		for deadline := time.Now().Add(wait); !st.Parked; time.Sleep(5 * time.Millisecond) {
+			st, _ = e.f.Status("t1")
+			if time.Now().After(deadline) {
+				t.Fatalf("not parked: %+v", st)
+			}
+		}
+		select {
+		case <-e.served:
+		case <-time.After(wait):
+			t.Fatal("the parked brain's connection is still served")
+		}
+		e.crash() // waits for the brain to return after its connection closed
+		if err := e.f.Release("t1", st.Held[0].ID, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		e.launch()
+		o := e.outcome("t1")
+		if o.State != harness.OutcomeSucceeded || o.Done.Text != "sent" {
+			t.Fatalf("outcome %+v", o)
+		}
+		if n := e.f.ActionRuns("t1", "mail.send"); n != 1 {
+			t.Errorf("mail.send ran %d times, want once", n)
+		}
+		if st, _ := e.f.Status("t1"); st.Failures != 0 || st.Attempt != 2 {
+			t.Errorf("status %+v: a park is no failure", st)
 		}
 		calls := modelCalls(t, e.snapshot(), "t1")
 		if last := calls[len(calls)-1]; toolResult(last, "c1", harness.CodeInterrupted) || toolResult(last, "c1", harness.CodeCancelled) {

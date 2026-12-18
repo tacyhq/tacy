@@ -25,6 +25,10 @@ var digestRef = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*(?::[0-9]+)?(?:
 // The tunnel runs in-container (cloudflared is gatewayd's child in agentvm, since 2026-11-21), so the
 // confined variant's seventh service (cftunnel, branch vm-fix-b-cloudflared) isn't listed: a compose with it is
 // refused unless a signed trust list names it.
+//
+// The brain's runner is "runner" (v0.23.x: one container for every sandbox) or, per task (the per-task sandbox design §3), the runner
+// containers runner-00, runner-01, … (RunnerContainer), which every check takes as the runner's; a release with
+// unlockd has exactly one of the two forms (ReleaseShape).
 var ReleaseServices = []string{"setup", "agentd", "runner", "agentvm", "vaultd", "unlockd"}
 
 // E2EDiagService is the end-to-end test's diag service (cmd/e2e overlay): accepted only by ComposeImagesE2E, with
@@ -94,8 +98,12 @@ const (
 	E2EDiagRootException = "e2e push diag (fixb): pid and network host, cap_add ALL, seccomp unconfined, device cgroup rules"
 )
 
-// RunnerService is the brain's sandbox service (runnerd): gVisor needs seccomp unconfined in it.
+// RunnerService is the brain's sandbox service (runnerd) of v0.23.x's form: gVisor needs seccomp unconfined in it, as
+// in each per-task runner (RunnerContainer).
 const RunnerService = "runner"
+
+// runnerService: n runs runnerd, in either form.
+func runnerService(n string) bool { return n == RunnerService || RunnerContainer(n) }
 
 // setupCaps are what setup may add back after cap_drop ALL: it makes the socket directories for each uid.
 var setupCaps = []string{"CHOWN", "DAC_OVERRIDE", "FOWNER"}
@@ -226,7 +234,7 @@ func servicePrivileges(n string, svc map[string]any, level diagLevel) error {
 	}
 	for _, k := range []string{"ipc", "uts", "userns_mode", "cgroup", "cgroup_parent", "devices", "volumes_from", "configs", "secrets",
 		"sysctls", "runtime", "isolation"} {
-		if _, ok := svc[k]; ok {
+		if v, ok := svc[k]; ok && !(k == "ipc" && v == "private" && RunnerContainer(n)) { // a per-task runner's own IPC namespace
 			return fmt.Errorf("service %s sets %s: (host namespaces, devices, another container's volumes or host files)", n, k)
 		}
 	}
@@ -259,7 +267,7 @@ func servicePrivileges(n string, svc map[string]any, level diagLevel) error {
 		for _, o := range opts {
 			switch {
 			case o == "no-new-privileges:true" || o == "no-new-privileges=true" || o == "no-new-privileges":
-			case o == "seccomp:unconfined" && (n == RunnerService || root):
+			case o == "seccomp:unconfined" && (runnerService(n) || root):
 			default:
 				return fmt.Errorf("service %s sets security_opt %q (only no-new-privileges; seccomp unconfined for the runner's gVisor)", n, o)
 			}
@@ -314,7 +322,11 @@ func composeImages(compose string, level diagLevel, allowed []string) (map[strin
 			return nil, fmt.Errorf("service %s isn't a mapping", n)
 		}
 		diag := e2e && n == E2EDiagService
-		if !slices.Contains(allowed, n) && !diag {
+		// The per-task runners stand for the runner wherever it is allowed (a release's services, not the key service's),
+		// in a release with unlockd only (the v1 line: its production check is the exact shape, ReleaseShape).
+		_, v1 := services[UnlockdService]
+		perTask := RunnerContainer(n) && slices.Contains(allowed, RunnerService) && v1
+		if !slices.Contains(allowed, n) && !diag && !perTask {
 			return nil, fmt.Errorf("service %s isn't one of the release's (%s)", n, strings.Join(allowed, ", "))
 		}
 		if err := servicePrivileges(n, svc, level); err != nil {
@@ -385,11 +397,20 @@ const ImagesCheck = "docker compose pins every image by digest (no tag, no build
 // arguments. runnerd refuses to start unless the release and runsc's hash are the ones built into it and the brain
 // in its image has that hash, and the image is pinned by digest, so these describe what runs. Facts only: an older
 // compose (the brain in its own container) has none, and nothing here passes or fails a check.
+//
+// With the per-task runners (the per-task sandbox design §3: runner-00, …), the facts are read from runner-00's arguments, and "brain
+// sandbox" adds ", one per task, own uid and limits" when every runner runs the same command with -max 1 and
+// -one-life, under a uid of its own that isn't root, with a memory and thread limit and a socket volume of its own
+// (ReleaseShape checks all of it exactly in a release; this reads it for the panel).
 func SandboxFacts(compose string) map[string]string {
 	var doc struct {
 		Services map[string]struct {
 			NetworkMode string   `yaml:"network_mode"`
 			Command     []string `yaml:"command"`
+			User        any      `yaml:"user"`
+			MemLimit    any      `yaml:"mem_limit"`
+			PidsLimit   any      `yaml:"pids_limit"`
+			Volumes     []any    `yaml:"volumes"`
 		} `yaml:"services"`
 	}
 	facts := map[string]string{}
@@ -397,8 +418,36 @@ func SandboxFacts(compose string) map[string]string {
 		return facts
 	}
 	runner, ok := doc.Services["runner"]
+	perTask := false
 	if !ok {
-		return facts
+		var names []string
+		for n := range doc.Services {
+			if RunnerContainer(n) {
+				names = append(names, n)
+			}
+		}
+		if len(names) == 0 {
+			return facts
+		}
+		sort.Strings(names)
+		runner = doc.Services[names[0]]
+		args := strings.Join(runner.Command, "\x00")
+		perTask = strings.Contains("\x00"+args+"\x00", "\x00-max\x001\x00") && slices.Contains(runner.Command, "-one-life")
+		uids, vols := map[string]bool{}, map[string]bool{}
+		for _, n := range names {
+			s := doc.Services[n]
+			user, _ := s.User.(string)
+			uid, _, _ := strings.Cut(user, ":")
+			mem, _ := s.MemLimit.(string)
+			pids, _ := s.PidsLimit.(int)
+			vol := ""
+			if len(s.Volumes) == 1 {
+				vol, _ = s.Volumes[0].(string)
+			}
+			perTask = perTask && strings.Join(s.Command, "\x00") == args && uid != "" && uid != "0" && uid != "root" && !uids[uid] &&
+				mem != "" && pids > 0 && s.NetworkMode == "none" && vol != "" && !vols[vol]
+			uids[uid], vols[vol] = true, true
+		}
 	}
 	arg, rootless := map[string]string{}, false
 	for i, a := range runner.Command {
@@ -422,6 +471,9 @@ func SandboxFacts(compose string) map[string]string {
 	if runner.NetworkMode == "none" {
 		sb += ", no network"
 	}
+	if perTask {
+		sb += ", one per task, own uid and limits"
+	}
 	facts["brain sandbox"] = sb
 	if hex64.MatchString(arg["-runsc-sha256"]) {
 		facts["gvisor runsc sha256"] = arg["-runsc-sha256"]
@@ -433,10 +485,22 @@ func SandboxFacts(compose string) map[string]string {
 }
 
 // checkImages runs ComposeImages on the attested compose, records each service's image as the fact
-// "image <service>" and the brain's sandbox (SandboxFacts), and adds the check.
+// "image <service>" and the brain's sandbox (SandboxFacts), and adds the check. The per-task runners, all of one
+// image in a release, are the one fact "image runner" (as v0.23.x's runner); runners of differing images (an e2e
+// overlay's) keep a fact each.
 func (r *Result) checkImages(compose string, level diagLevel, services []string) bool {
 	images, err := composeImages(compose, level, services)
+	runnerImgs := map[string]bool{}
 	for svc, img := range images {
+		if RunnerContainer(svc) {
+			runnerImgs[img] = true
+		}
+	}
+	for svc, img := range images {
+		if RunnerContainer(svc) && len(runnerImgs) == 1 && images[RunnerService] == "" {
+			r.Facts["image "+RunnerService] = img
+			continue
+		}
 		r.Facts["image "+svc] = img
 	}
 	if err == nil {

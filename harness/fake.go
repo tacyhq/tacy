@@ -90,12 +90,31 @@ func (m *MemStore) AddSteer(id string, st Steer) error {
 	return nil
 }
 
+func (m *MemStore) SetParked(id string, parked bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t := m.tasks[id]; t != nil && !t.ended {
+		t.st.Parked = parked
+	}
+	return nil
+}
+
+func (m *MemStore) SetCancelled(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t := m.tasks[id]; t != nil && !t.ended {
+		t.st.Cancelled = true
+	}
+	return nil
+}
+
 func (m *MemStore) EndTask(id string, o Outcome) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if t := m.tasks[id]; t != nil && !t.ended {
 		t.ended = true
-		t.st.Outcome, t.st.State, t.st.Sub, t.st.Ended = o.State, EndState(o.State), "", m.now()
+		t.st.Outcome, t.st.State, t.st.Sub, t.st.Ended, t.st.Parked = o.State, EndState(o.State), "", m.now(), false
+		t.st.Cancelled = false
 	}
 	return nil
 }
@@ -352,16 +371,15 @@ func (f *Fake) ModelCalls(task string) int {
 	return f.models[task]
 }
 
-// SendRaw writes b as is to the connected brain (tests: malformed and oversize frames). False when none.
+// SendRaw writes b as is to every connected brain (tests: malformed and oversize frames). False when none.
 func (f *Fake) SendRaw(b []byte) bool {
 	f.init()
 	f.Runtime.mu.Lock()
 	defer f.Runtime.mu.Unlock()
-	if f.sess == nil {
-		return false
+	for _, s := range f.brains {
+		s.send(outItem{raw: append([]byte(nil), b...)})
 	}
-	f.sess.send(outItem{raw: append([]byte(nil), b...)})
-	return true
+	return len(f.brains) > 0
 }
 
 // Listen serves brains connecting to a unix socket at path until ctx ends (local dev: point a brain at it).

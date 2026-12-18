@@ -310,8 +310,7 @@ func (t *Task) request(ctx context.Context, typ, id string, body any, out any) e
 		c.mu.Unlock()
 		return err
 	}
-	select {
-	case r := <-ch:
+	result := func(r reply) error {
 		if r.err != nil {
 			return r.err
 		}
@@ -320,6 +319,10 @@ func (t *Task) request(ctx context.Context, typ, id string, body any, out any) e
 			return err
 		}
 		return nil
+	}
+	select {
+	case r := <-ch:
+		return result(r)
 	case <-ctx.Done():
 		c.mu.Lock()
 		if _, ok := c.waiters[key]; ok {
@@ -328,7 +331,12 @@ func (t *Task) request(ctx context.Context, typ, id string, body any, out any) e
 		c.mu.Unlock()
 		return ctx.Err()
 	case <-c.closed:
-		return c.Err()
+		select {
+		case r := <-ch: // the result came before the close (the runtime answers done, then closes): it counts
+			return result(r)
+		default:
+			return c.Err()
+		}
 	}
 }
 

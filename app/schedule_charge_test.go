@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"net/http"
@@ -25,7 +26,7 @@ func (e *schedEnv) callH(h http.HandlerFunc, body any, headers map[string]string
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
-	h(w, r)
+	h(w, r.WithContext(withUser(r.Context(), cmp.Or(e.tag, randomHex(16)))))
 	var out map[string]any
 	json.Unmarshal(w.Body.Bytes(), &out)
 	return w.Code, out, w.Header()

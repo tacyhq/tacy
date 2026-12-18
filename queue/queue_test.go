@@ -2,6 +2,7 @@ package queue
 
 import (
 	"database/sql"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,6 +110,148 @@ func TestMigrateFromFirstRelease(t *testing.T) {
 	s.Close()
 	if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "newer") {
 		t.Fatalf("a newer schema was opened: %v", err)
+	}
+}
+
+// Parked marks (the per-task sandbox design §4) across a rollback: the table is an extra, not a migration, so the release before it
+// (v0.23.x) opens the file (same user_version) and runs its own statements on it, never reading or clearing the
+// marks: it resumes a parked task in a brain and ends it, and deletes another. Back on this release, Open drops the
+// marks of tasks ended or deleted meanwhile; a task still open keeps its mark (the runtime drops it when no request
+// is still held for a person: harness.Runtime.Restore).
+func TestParkedAcrossRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "space.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"tk_still", "tk_ended", "tk_deleted"} {
+		if err := s.AddTask(id, []byte(`{"space":"s_chat"}`), nil); err != nil {
+			t.Fatal(err)
+		}
+		s.SetState(id, harness.StateWaiting, harness.WaitApproval)
+		if err := s.SetParked(id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	if v != SchemaVersion {
+		t.Fatalf("user_version %d: an older release would refuse the file (it knows %d)", v, SchemaVersion)
+	}
+	// v0.23.0's EndTask and DeleteTask, statement for statement.
+	for _, q := range []string{
+		`UPDATE tasks SET ended = 1, outcome = 'succeeded', state = 'done', sub = '', ended_at = 1 WHERE id = 'tk_ended' AND ended = 0`,
+		`DELETE FROM tasks WHERE id = 'tk_deleted'`, `DELETE FROM steers WHERE task = 'tk_deleted'`,
+		`DELETE FROM journal WHERE task = 'tk_deleted'`, `DELETE FROM checkpoints WHERE task = 'tk_deleted'`,
+		`DELETE FROM events WHERE task = 'tk_deleted'`, `DELETE FROM delivered WHERE task = 'tk_deleted'`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("v0.23.0's %q: %v", q, err)
+		}
+	}
+	db.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var marks []string
+	rows, err := s.db.Query(`SELECT task FROM parked ORDER BY task`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		marks = append(marks, id)
+	}
+	rows.Close()
+	if !slices.Equal(marks, []string{"tk_still"}) {
+		t.Fatalf("marks after the rollback and back %v, want tk_still's only", marks)
+	}
+	if open, _ := s.OpenTasks(); len(open) != 1 || !open[0].Parked {
+		t.Fatalf("open %+v", open)
+	}
+	if s.AddTask("tk_deleted", []byte(`{}`), nil) != nil {
+		t.Fatal("the deleted id")
+	}
+	if st, _ := s.Task("tk_deleted"); st == nil || st.Parked {
+		t.Fatalf("a deleted task's id came back parked: %+v", st)
+	}
+}
+
+// The cancel's mark across a rollback (the per-task sandbox design slice 7): the file keeps its schema version, v0.23.0's statements run
+// on it, and back on this release Open drops the marks of the tasks v0.23.0 ended or deleted; a task v0.23.0 resumed
+// and left open keeps its mark, so this release ends it (the person had cancelled it).
+func TestCancelledAcrossRollback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "space.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, _ := json.Marshal(harness.Start{Space: "s1", Attempt: 1, Agent: harness.AgentRef{ID: "a", Version: "1", Digest: "00"},
+		Models: []string{"m"}, Limits: harness.TaskLimits{MaxSteps: 4, MaxModelCalls: 4}})
+	for _, id := range []string{"tk_still", "tk_ended", "tk_deleted"} {
+		if err := s.AddTask(id, start, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetCancelled(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Close()
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	if v != SchemaVersion {
+		t.Fatalf("user_version %d: an older release would refuse the file (it knows %d)", v, SchemaVersion)
+	}
+	for _, q := range []string{
+		`UPDATE tasks SET attempt = 2 WHERE id = 'tk_still'`, // v0.23.0 resumed it
+		`UPDATE tasks SET ended = 1, outcome = 'succeeded', state = 'done', sub = '', ended_at = 1 WHERE id = 'tk_ended' AND ended = 0`,
+		`DELETE FROM tasks WHERE id = 'tk_deleted'`, `DELETE FROM steers WHERE task = 'tk_deleted'`,
+		`DELETE FROM journal WHERE task = 'tk_deleted'`, `DELETE FROM checkpoints WHERE task = 'tk_deleted'`,
+		`DELETE FROM events WHERE task = 'tk_deleted'`, `DELETE FROM delivered WHERE task = 'tk_deleted'`} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("v0.23.0's %q: %v", q, err)
+		}
+	}
+	db.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var marks []string
+	rows, err := s.db.Query(`SELECT task FROM cancelled ORDER BY task`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		marks = append(marks, id)
+	}
+	rows.Close()
+	if !slices.Equal(marks, []string{"tk_still"}) {
+		t.Fatalf("marks after the rollback and back %v, want tk_still's only", marks)
+	}
+	f := harness.NewFakeOn(s)
+	if ids, err := f.Restore(); err != nil || len(ids) != 0 {
+		t.Fatalf("restored %v %v: the cancelled task was resumed", ids, err)
+	}
+	if st, _ := s.Task("tk_still"); st == nil || st.Ended.IsZero() || st.Outcome != harness.OutcomeCancelled || st.Cancelled {
+		t.Fatalf("tk_still after the restore: %+v", st)
+	}
+	if open, _ := s.OpenTasks(); len(open) != 0 {
+		t.Fatalf("open %+v", open)
 	}
 }
 

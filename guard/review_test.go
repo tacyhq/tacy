@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"github.com/tacyhq/tacy/approval"
 	"net/http"
@@ -330,11 +331,11 @@ func TestFilesReadPick(t *testing.T) {
 	f := TaskFile{Name: "big.txt", Text: strings.Repeat(strings.Repeat("word ", 700)+"\n\n", 15)} // 15 sections
 	s.init(TaskOptions{Files: []TaskFile{f, {Name: "small.txt", Text: "Small."}}}, reviewDef)
 	n := len(s.files[0].secs)
-	first, err := s.pick(0, nil, maxSectionsPerRead)
+	first, err := s.pick(0, nil, maxSectionsPerRead, 0)
 	if err != nil || len(first) != maxSectionsPerRead || first[0] != (secRef{0, 0}) {
 		t.Fatalf("first %v %v", first, err)
 	}
-	second, _ := s.pick(0, nil, maxSectionsPerRead) // pending ones aren't taken twice (two calls in one step)
+	second, _ := s.pick(0, nil, maxSectionsPerRead, 0) // pending ones aren't taken twice (two calls in one step)
 	if len(second) != n-maxSectionsPerRead+1 || second[0] != (secRef{0, maxSectionsPerRead}) || second[len(second)-1] != (secRef{1, 0}) {
 		t.Fatalf("second %v (n %d)", second, n)
 	}
@@ -344,19 +345,51 @@ func TestFilesReadPick(t *testing.T) {
 	for _, r := range second {
 		s.done(r, true, 0)
 	}
-	if again, _ := s.pick(0, nil, maxSectionsPerRead); len(again) != 1 || again[0] != (secRef{0, 3}) { // the failed one, once more
+	if again, _ := s.pick(0, nil, maxSectionsPerRead, 0); len(again) != 1 || again[0] != (secRef{0, 3}) { // the failed one, once more
 		t.Fatalf("retry %v", again)
 	}
 	s.done(secRef{0, 3}, false, 0)
-	if none, _ := s.pick(0, nil, maxSectionsPerRead); len(none) != 0 || s.unread() != 0 {
+	if none, _ := s.pick(0, nil, maxSectionsPerRead, 0); len(none) != 0 || s.unread() != 0 {
 		t.Fatalf("after two tries %v", none)
 	}
-	if got, err := s.pick(2, []int{1}, maxSectionsPerRead); err != nil || len(got) != 1 || got[0] != (secRef{1, 0}) {
+	if got, err := s.pick(2, []int{1}, maxSectionsPerRead, 0); err != nil || len(got) != 1 || got[0] != (secRef{1, 0}) {
 		t.Fatalf("named %v %v", got, err)
 	}
 	for _, bad := range [][2]any{{3, []int(nil)}, {1, []int{0}}, {1, []int{n + 1}}, {0, []int{1}}} {
-		if _, err := s.pick(bad[0].(int), bad[1].([]int), maxSectionsPerRead); err == nil {
+		if _, err := s.pick(bad[0].(int), bad[1].([]int), maxSectionsPerRead, 0); err == nil {
 			t.Errorf("pick %v: no error", bad)
+		}
+	}
+}
+
+// files_read calls running at once never take more parts than the cap together: the cap check and the pending mark
+// are one step (before, each call counted the attempts, then picked, so three calls of one step could each take the
+// parts the cap left).
+func TestFilesReadPickCapAtomic(t *testing.T) {
+	const capParts = maxSectionsPerRead + 8 // two calls' worth, the second cut short
+	for range 50 {
+		var s filesState
+		s.init(TaskOptions{Files: []TaskFile{{Name: "big.txt", Text: strings.Repeat(strings.Repeat("word ", 700)+"\n\n", 3*maxSectionsPerRead)}}}, reviewDef)
+		if n := len(s.files[0].secs); n <= capParts {
+			t.Fatalf("%d sections", n)
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		picked, capped := 0, 0
+		for range 6 {
+			wg.Go(func() {
+				refs, err := s.pick(0, nil, maxSectionsPerRead, capParts)
+				mu.Lock()
+				defer mu.Unlock()
+				picked += len(refs)
+				if errors.Is(err, errFileCap) {
+					capped++
+				}
+			})
+		}
+		wg.Wait()
+		if picked != capParts || capped == 0 || s.attempts() != capParts {
+			t.Fatalf("picked %d, %d calls capped, attempts %d; cap %d", picked, capped, s.attempts(), capParts)
 		}
 	}
 }

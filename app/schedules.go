@@ -52,7 +52,9 @@ import (
 //	POST /spaces/reseal             {where and who (the new seal key), old_seal, old_proof} -> {space, seal}
 //
 // Every call's seal key must be the one pinned for its space (v0.16.0, runauth.CheckPin; 403 seal_mismatch
-// otherwise); POST /spaces/reseal moves the pin to a new seal key, proving the old one too (runauth.CheckReseal).
+// otherwise); POST /spaces/reseal moves the pin to a new seal key, proving the old one too (runauth.CheckReseal), and
+// pins nothing for a space without one. A tagged space id must be its signer's (the per-task sandbox design §5, 403 space_id_mismatch),
+// and a space's first call is counted against the relay's tag (the per-task sandbox design §4: 400 tag_required, 429 too_many_spaces).
 
 // Limits.
 const (
@@ -87,8 +89,9 @@ func (s *server) personal() bool {
 	return ok && s.triggers != nil && s.results != nil && s.holders != nil
 }
 
-// callWho checks a schedule call's where and who and claims its nonce; it writes the error itself (false).
-func (s *server) callWho(w http.ResponseWriter, label string, where *runauth.Where, items ...string) (runauth.Who, bool) {
+// callWho checks a schedule call's where and who and claims its nonce; it writes the error itself (false). tag is the
+// relay's account tag (X-Agent-User), which a space's first call is counted against.
+func (s *server) callWho(w http.ResponseWriter, tag, label string, where *runauth.Where, items ...string) (runauth.Who, bool) {
 	rg, _ := s.agent.(*recGateway)
 	if !s.personal() || rg == nil || rg.vmKey == nil {
 		fail(w, 503, "identity_unavailable")
@@ -96,19 +99,53 @@ func (s *server) callWho(w http.ResponseWriter, label string, where *runauth.Whe
 	}
 	who, err := runauth.CheckCall(rg.vmKey, label, where, time.Now(), items...)
 	if err != nil {
-		failDetail(w, 403, "bad_proof", err.Error())
+		proofFail(w, err)
 		return runauth.Who{}, false
 	}
 	// The space's pinned seal key (v0.16.0): another key proven for the space changes nothing in it.
-	switch err := runauth.CheckPin(rg.pins, who, time.Now()); {
-	case errors.Is(err, runauth.ErrSealPinned):
-		failDetail(w, 403, "seal_mismatch", err.Error())
-		return runauth.Who{}, false
-	case err != nil:
-		fail(w, 500, "store_unavailable")
+	if !pinFail(w, runauth.CheckPin(rg.pins, who, tag, time.Now())) {
 		return runauth.Who{}, false
 	}
 	return s.claimNonce(w, rg, who, where)
+}
+
+// proofFail writes a refused where and who: 403 space_id_mismatch for a tagged space id that isn't the signer's
+// (the per-task sandbox design §5), 403 bad_proof for the rest.
+func proofFail(w http.ResponseWriter, err error) {
+	if errors.Is(err, runauth.ErrSpaceIDMismatch) {
+		failDetail(w, 403, "space_id_mismatch", err.Error())
+		return
+	}
+	failDetail(w, 403, "bad_proof", err.Error())
+}
+
+// pinFail writes runauth.CheckPin's refusal, if any (false): 403 seal_mismatch, and for a space's first call 400
+// tag_required without the relay's tag or 429 too_many_spaces past the day's new spaces (the per-task sandbox design §4).
+func pinFail(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, runauth.ErrSealPinned):
+		failDetail(w, 403, "seal_mismatch", err.Error())
+	case errors.Is(err, runauth.ErrPinTag):
+		failDetail(w, 400, "tag_required", err.Error())
+	case errors.Is(err, runauth.ErrPinCap):
+		failDetail(w, 429, "too_many_spaces", err.Error())
+	default:
+		fail(w, 500, "store_unavailable")
+	}
+	return false
+}
+
+// verifyFail writes a refused run, task, search or pictures request (recGateway.Verify and the checks after it): the
+// new-space cap and a missing relay tag answer as at the schedule doors (pinFail: 429 too_many_spaces, 400
+// tag_required; go-live review v0.24.0 L5), anything else 400 with its reason, as before.
+func verifyFail(w http.ResponseWriter, err error) {
+	if errors.Is(err, runauth.ErrPinCap) || errors.Is(err, runauth.ErrPinTag) {
+		pinFail(w, err)
+		return
+	}
+	fail(w, 400, err.Error())
 }
 
 // claimNonce claims a checked call's nonce; it writes the error itself (false).
@@ -144,7 +181,8 @@ type resealRequest struct {
 }
 
 // spaceReseal moves a personal space's pinned seal key to a new one (a rotation): the call proves the new key as any
-// call does and the old one with its own space proof, and the pin moves only from the key it holds now.
+// call does and the old one with its own space proof, and the pin moves only from the key it holds now. A space with
+// no pin gets none (the per-task sandbox design §4): the answer is the same, and its next call pins the new key on first use, counted.
 func (s *server) spaceReseal(w http.ResponseWriter, r *http.Request) {
 	var req resealRequest
 	if !readCall(w, r, 8<<10, &req) {
@@ -157,7 +195,7 @@ func (s *server) spaceReseal(w http.ResponseWriter, r *http.Request) {
 	}
 	who, err := runauth.CheckReseal(rg.vmKey, &req.Where, req.OldSeal, req.OldProof, time.Now())
 	if err != nil {
-		failDetail(w, 403, "bad_proof", err.Error())
+		proofFail(w, err)
 		return
 	}
 	if _, ok := s.claimNonce(w, rg, who, &req.Where); !ok {
@@ -222,7 +260,7 @@ func (s *server) scheduleInstall(w http.ResponseWriter, r *http.Request) {
 	if !readCall(w, r, 2*trigger.MaxDefinition+8<<10, &req) {
 		return
 	}
-	who, ok := s.callWho(w, runauth.InstallLabel, &req.Where, req.Definition.Hash())
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.InstallLabel, &req.Where, req.Definition.Hash())
 	if !ok {
 		return
 	}
@@ -331,7 +369,7 @@ func (s *server) scheduleList(w http.ResponseWriter, r *http.Request) {
 	if !readCall(w, r, 8<<10, &req) {
 		return
 	}
-	who, ok := s.callWho(w, runauth.ListLabel, &req)
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ListLabel, &req)
 	if !ok {
 		return
 	}
@@ -368,7 +406,7 @@ func (s *server) stopSchedule(w http.ResponseWriter, r *http.Request, remove boo
 	if remove {
 		label = runauth.RemoveLabel
 	}
-	who, ok := s.callWho(w, label, &req.Where, req.Agent)
+	who, ok := s.callWho(w, userFrom(r.Context()), label, &req.Where, req.Agent)
 	if !ok {
 		return
 	}
@@ -452,7 +490,7 @@ func (s *server) scheduleResults(w http.ResponseWriter, r *http.Request) {
 	if !readCall(w, r, 8<<10, &req) {
 		return
 	}
-	who, ok := s.callWho(w, runauth.ResultsLabel, &req.Where, strconv.FormatInt(req.After, 10))
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ResultsLabel, &req.Where, strconv.FormatInt(req.After, 10))
 	if !ok {
 		return
 	}
@@ -481,7 +519,7 @@ func (s *server) scheduleResult(w http.ResponseWriter, r *http.Request) {
 	if !readCall(w, r, 8<<10, &req) {
 		return
 	}
-	who, ok := s.callWho(w, runauth.ResultLabel, &req.Where, req.Task)
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ResultLabel, &req.Where, req.Task)
 	if !ok {
 		return
 	}
@@ -513,7 +551,7 @@ func (s *server) scheduleResultsDelete(w http.ResponseWriter, r *http.Request) {
 		failDetail(w, 400, "bad_request", "tasks: 1 to 50 task ids")
 		return
 	}
-	who, ok := s.callWho(w, runauth.ResultsDeleteLabel, &req.Where, strings.Join(req.Tasks, ","))
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.ResultsDeleteLabel, &req.Where, strings.Join(req.Tasks, ","))
 	if !ok {
 		return
 	}

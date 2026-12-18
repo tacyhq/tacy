@@ -53,14 +53,14 @@ func TestOnlyAgentdMountsTasksTmpfs(t *testing.T) {
 			}
 		}
 	}
-	for _, svc := range []string{"agentvm", "vaultd", "runner", UnlockdService} {
+	for _, svc := range []string{"agentvm", "vaultd", "runner-00", "runner-27", UnlockdService} {
 		refused(svc+" mounts it", withMount(t, rel, svc, TasksDir+":"+TasksDir), KeyProviderNone)
 		refused(svc+" mounts it elsewhere", withMount(t, rel, svc, TasksDir+":/data"), KeyProviderNone)
 		refused(svc+" mounts the queue file", withMount(t, rel, svc, TasksDir+"/queue.db:/q.db"), KeyProviderNone)
 		refused(svc+" mounts /run", withMount(t, rel, svc, "/run:/hostrun"), KeyProviderNone)
 	}
-	refused("agentd mounts it at another path", strings.Replace(rel, "      - "+TasksDir+":"+TasksDir+"\n    command: [\"-runner-socket\"",
-		"      - "+TasksDir+":/data\n    command: [\"-runner-socket\"", 1), KeyProviderNone)
+	refused("agentd mounts it at another path", strings.Replace(rel, "      - "+TasksDir+":"+TasksDir+"\n    command: [\"-runners\"",
+		"      - "+TasksDir+":/data\n    command: [\"-runners\"", 1), KeyProviderNone)
 	refused("the KMS fallback with it", rel, KeyProviderKMS)
 	for _, bad := range []string{TasksDir + "=10003:10003:0750", TasksDir + "=10001:10003:0700", TasksDir + "=10003:10001:0700"} {
 		refused("setup makes "+bad, strings.Replace(rel, TasksDir+"=10003:10003:0700", bad, 1), KeyProviderNone)

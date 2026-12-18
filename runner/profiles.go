@@ -24,10 +24,16 @@ type Config struct {
 // container (compose: mem_limit, pids_limit), which holds only the brain today; MemoryBytes applies with cgroups.
 var BrainLimits = sandbox.Limits{MemoryBytes: 512 << 20, Pids: 256, NoFile: 256}
 
+// BrainGoMemLimit is the brain's Go soft memory limit (GOMEMLIMIT). One brain holds one task (the per-task sandbox design), and each
+// runner container has 256 MiB (cmd/compose runnerMem) for its brain, runsc and runnerd, so the brain's heap is held
+// well under it: 160 MiB (the per-task sandbox design §7; the load test reads each runner's memory peak against its limit).
+const BrainGoMemLimit = "160MiB"
+
 // BrainRunsc prepares the brain's profile: a root holding only the brain binary (copied from bin into dir and
 // checked against sum, its pin; sum "" skips the check, tests only), the brain as the sandbox's first process with
 // its harness socket as fd 3, no /work or /tmp, no network, no host sockets, the Sentry without direct host file
-// access.
+// access. v0.23.x's runner (-brain); one-life runners take the root from the image (BrainRunscImageRoot,
+// -brain-root).
 func BrainRunsc(cfg Config, bin, sum string) (*sandbox.Runsc, error) {
 	root := filepath.Join(cfg.Dir, "brain-root")
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -48,13 +54,27 @@ func BrainRunsc(cfg Config, bin, sum string) (*sandbox.Runsc, error) {
 	if err := os.Chmod(root, 0o555); err != nil {
 		return nil, err
 	}
+	return brainProfile(cfg, root)
+}
+
+// BrainRunscImageRoot is the brain's profile with its root taken from runnerd's image as it is (the per-task sandbox design §3): root
+// holds only the brain binary, both owned by root and writable by no one else, the binary matching sum
+// (sandbox.CheckBrainRoot). No copy in runnerd's tmpfs, which its own uid could rewrite for a later brain.
+func BrainRunscImageRoot(cfg Config, root, sum string) (*sandbox.Runsc, error) {
+	if err := sandbox.CheckBrainRoot(root, sum); err != nil {
+		return nil, err
+	}
+	return brainProfile(cfg, root)
+}
+
+func brainProfile(cfg Config, root string) (*sandbox.Runsc, error) {
 	r, err := runsc(cfg, "brain")
 	if err != nil {
 		return nil, err
 	}
 	r.RootFS = root
 	r.Init = []string{"/brain", "--fd", "3"}
-	r.Env = []string{"GOMEMLIMIT=384MiB"}
+	r.Env = []string{"GOMEMLIMIT=" + BrainGoMemLimit}
 	r.Limits = BrainLimits
 	r.NoWork, r.NoDirectFS, r.Hostname = true, true, "brain"
 	return r, nil

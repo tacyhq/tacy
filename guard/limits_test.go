@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tacyhq/tacy/proto"
+	"github.com/tacyhq/tacy/safety"
 )
 
 func TestToolGates(t *testing.T) {
@@ -246,5 +247,45 @@ func TestSystemPromptAndParallelFlag(t *testing.T) {
 	}
 	if _, ok := fm.requests[1]["parallel_tool_calls"]; ok {
 		t.Fatal("parallel_tool_calls sent without tools (last step)")
+	}
+}
+
+// ResumeEvery against the release's lease rate on the VM's shared model key (go-live review M2): the open tasks the
+// hourly restart puts back, at most MaxRuns of them, each a research task leasing the model key researchLeases times
+// (up to 5 acting-model calls, a reader call per search result for 2 searches of 5, one page read), all taken the
+// moment it resumes (the worst case: in a run they spread over its steps), get every lease from the vault's own
+// limiter at the release's key and connector rates, resumed ResumeEvery apart; and the spacing alone keeps them to
+// the refill. Resumed all at once, as before the spacing, they don't fit.
+func TestResumeSpacingFitsKeyRate(t *testing.T) {
+	const researchLeases = 5 + 2*5 + 1
+	rates := safety.ChatRelease("f_chat", "", nil, 300).Rates
+	if perSecond := float64(rates.Key.PerMinute) / 60; float64(researchLeases)/DefaultLimits.ResumeEvery.Seconds() > perSecond {
+		t.Errorf("one resume every %v asks for %.1f leases a second, more than the key's refill (%.0f)", DefaultLimits.ResumeEvery,
+			float64(researchLeases)/DefaultLimits.ResumeEvery.Seconds(), perSecond)
+	}
+	refused := func(every time.Duration) int {
+		now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+		l := &safety.Limiter{Now: func() time.Time { return now }}
+		n := 0
+		for k := range DefaultLimits.MaxRuns {
+			if k > 0 {
+				now = now.Add(every)
+			}
+			for range researchLeases {
+				if l.Allow([]string{"key:" + tinfoilKey, "connector:model", fmt.Sprintf("space:s_%d", k)},
+					[]safety.Rate{rates.Key, rates.Connector, rates.Space}) != "" {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	if n := refused(DefaultLimits.ResumeEvery); n != 0 {
+		t.Errorf("%d tasks resumed %v apart: %d leases refused", DefaultLimits.MaxRuns, DefaultLimits.ResumeEvery, n)
+	}
+	if n := refused(0); n == 0 {
+		t.Error("all at once fits too: the test no longer shows the burst")
+	} else {
+		t.Logf("resumed all at once: %d of %d leases refused", n, DefaultLimits.MaxRuns*researchLeases)
 	}
 }

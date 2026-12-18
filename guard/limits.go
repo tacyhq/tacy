@@ -2,8 +2,12 @@ package guard
 
 import (
 	"context"
+	"encoding/json"
+	"encoding/json/jsontext"
 	"sync"
 	"time"
+
+	"github.com/tacyhq/tacy/harness"
 )
 
 // Limits is how much the VM takes on at once. Set by flags (app/main.go); the compose passes none, so the attested
@@ -11,14 +15,30 @@ import (
 // 2 GB).
 //
 // Users: the relay (the chat's Worker) sends an opaque per-user tag in X-Agent-User (an HMAC of the user id under
-// a Worker secret, rotated daily). The VM uses it only to count runs and tool calls per user here, in memory, and
-// never logs or stores it. Requests without a tag share one bucket ("").
+// a Worker secret, rotated daily). The VM uses it to count runs and tool calls per user here and tasks holding a brain
+// in the runtime (its caps), in memory, and never logs it. Requests without a tag share one bucket ("").
 type Limits struct {
 	MaxRuns      int           // runs at once (all users)
 	MaxQueue     int           // runs waiting for a slot (all users); beyond that: 429 queue_full
 	QueueTimeout time.Duration // longest wait for a slot; then the run ends with an error event
 	UserRuns     int           // runs at once per user
 	UserQueue    int           // runs waiting per user; beyond that: 429 user_queue_full
+
+	// The runtime's caps on tasks holding a brain (the per-task sandbox design §4, harness.Caps): a task over one waits in the queue.
+	AccountRuns         int // one user tag's tasks (POST /tasks and /run together) holding a brain at once
+	AccountStartsPerMin int // brains given to one user tag's tasks per minute (each a sandbox start)
+	UnattendedRuns      int // scheduled runs holding a brain at once, across the VM (the rest of MaxRuns is people's)
+	UnattendedSpaceRuns int // one space's scheduled runs holding a brain at once
+	// ResumeEvery spaces the open tasks agentd's restore puts back to run (harness.Caps.ResumeEvery; go-live review
+	// M2): after the hourly restart of every container, up to MaxRuns (24) of them would resume in the same second and
+	// lease the VM's shared model key together. Picked from the release's lease rate on that key and its connector
+	// (safety.ChatRelease: 600 a minute, so a token every 100 ms, burst 120): a resumed research task (the load test's:
+	// 5 steps, 2 searches, a page) leases the model key at most 16 times (5 acting-model calls, a reader call per
+	// search result for 2 searches of 5, one page read), so one resume every 1.6 s asks for at most 16 / 1.6 = 10 a
+	// second, the refill, and the burst stays for the reads' peaks and everyone else's calls. Even if each resumed task
+	// took its 16 at once, 24 resumes 1.6 s apart need 384 against the 120 + 23 × 1.6 s × 10 = 488 there by the last
+	// one (TestResumeSpacingFitsKeyRate). The cost: with 24 open, the last resumes 36.8 s after the first.
+	ResumeEvery time.Duration
 
 	RunTools       int // tool calls at once within one run (a step's calls run in parallel)
 	UserTools      int // searches and page fetches at once per user, across all their runs
@@ -34,8 +54,33 @@ type Limits struct {
 // (docs.tavily.com/documentation/rate-limits); burst + rate stays under that in any 60 s window.
 var DefaultLimits = Limits{
 	MaxRuns: 24, MaxQueue: 48, QueueTimeout: 60 * time.Second, UserRuns: 3, UserQueue: 3,
+	AccountRuns: 4, AccountStartsPerMin: 12, UnattendedRuns: 8, UnattendedSpaceRuns: 2, ResumeEvery: 1600 * time.Millisecond,
 	RunTools: 4, UserTools: 6, Searches: 12, SearchesPerMin: 75, SearchBurst: 20, Fetches: 16,
 	ImageDecodes: 3, Favicons: 8,
+}
+
+// Caps is the runtime's caps from l (harness.Runtime.Caps, with TaskOwner as its OwnerOf).
+func (l Limits) Caps() harness.Caps {
+	return harness.Caps{Account: l.AccountRuns, AccountStarts: l.AccountStartsPerMin, Unattended: l.UnattendedRuns,
+		UnattendedSpace: l.UnattendedSpaceRuns, ResumeEvery: l.ResumeEvery}
+}
+
+// TaskOwner is whom a task is for, as the runtime's caps count it (harness.Runtime.OwnerOf, the per-task sandbox design §4): a run a
+// schedule fired (ViaTrigger) is unattended, counted across the VM and per space, since it carries only its sponsor's
+// self-certified identity; any other task is its starter's relay tag (TaskOptions.User), so POST /tasks and /run
+// share one account's cap. Options that don't parse count as the tag "" (the bucket requests without a tag share).
+func TaskOwner(_ *harness.Start, opts jsontext.Value) harness.Owner {
+	var o struct {
+		User string `json:"user"`
+		Via  string `json:"via"`
+	}
+	if json.Unmarshal(opts, &o) != nil {
+		return harness.Owner{}
+	}
+	if o.Via == ViaTrigger {
+		return harness.Owner{Unattended: true}
+	}
+	return harness.Owner{Account: o.User}
 }
 
 // ---- tool calls: per-user and global caps, and the search provider's rate --------------------------------

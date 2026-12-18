@@ -332,6 +332,7 @@ func TestSearchTokenEHBPAndSlots(t *testing.T) {
 	}))
 	defer srv.Close()
 	conn, _ := agentclient.New(srv.URL, testRelaySeed, id.MarshalPublicKey())
+	conn.User = tasksUser // the relay's tag: the space's first call is counted against it (the per-task sandbox design §4)
 	good := conn
 	var got []proto.Event
 	if err := conn.Search(context.Background(), proto.SearchRequest{Query: "private lookup words", Decision: proto.SearchOnce},

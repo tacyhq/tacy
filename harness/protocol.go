@@ -125,7 +125,7 @@ type Hello struct {
 // Limits are what the runtime enforces on this connection, announced in welcome.
 type Limits struct {
 	MaxFrame      int `json:"max_frame"`       // largest frame the runtime accepts
-	MaxTasks      int `json:"max_tasks"`       // tasks started at once (min of both sides)
+	MaxTasks      int `json:"max_tasks"`       // tasks on this connection: 1, for its whole life (one task per brain)
 	MaxInflight   int `json:"max_inflight"`    // requests waiting for a result, per task
 	IdleTimeoutMs int `json:"idle_timeout_ms"` // silence with running tasks and nothing in flight = hung brain
 	CancelGraceMs int `json:"cancel_grace_ms"` // time to send done after cancel
@@ -133,7 +133,7 @@ type Limits struct {
 }
 
 // DefaultLimits are the runtime's defaults.
-var DefaultLimits = Limits{MaxFrame: MaxFrame, MaxTasks: 8, MaxInflight: 8, IdleTimeoutMs: 60_000,
+var DefaultLimits = Limits{MaxFrame: MaxFrame, MaxTasks: 1, MaxInflight: 8, IdleTimeoutMs: 60_000,
 	CancelGraceMs: 10_000, MaxCheckpoint: MaxCheckpoint}
 
 // Welcome is the runtime's answer to hello.

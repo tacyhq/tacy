@@ -206,6 +206,14 @@ func toolName(action string) string {
 // FileCapDenied starts the error of a files.read past the task's cap on parts (AgentDef.FileParts).
 const FileCapDenied = "file_cap"
 
+// errFileCap: pick found the task's cap on parts reached (another files.read took the last ones meanwhile).
+var errFileCap = errors.New(FileCapDenied)
+
+// fileCapMessage is a files.read's result past the cap of parts.
+func fileCapMessage(parts int) string {
+	return errorJSON(fmt.Sprintf("%s: this task has read its %d parts of the files, so nothing more is read. Don't call files_read again: work from what you have (Tacy lists the parts not read after your answer).", FileCapDenied, parts))
+}
+
 // ---- no egress -------------------------------------------------------------------------------------------------
 
 // NoEgressDenied starts the refusal of any outbound action of an agent that has none (AgentDef.NoEgress).
@@ -533,13 +541,20 @@ func (s *filesState) init(opts TaskOptions, d AgentDef) {
 type secRef struct{ file, sec int } // 0-based
 
 // pick takes the sections a files.read reads and marks them pending: those asked for (file: 1-based, 0 any;
-// secs: 1-based of that file, none: the next unread), at most limit (at most maxSectionsPerRead). Default order: never
-// tried, in file and section order; then failed ones with tries left. A section another files.read is reading isn't
-// taken.
-func (s *filesState) pick(file int, secs []int, limit int) ([]secRef, error) {
+// secs: 1-based of that file, none: the next unread), at most limit (at most maxSectionsPerRead) and, with capParts
+// (AgentDef.FileParts) above 0, at most what the cap leaves (errFileCap when nothing). Counting the attempts and
+// marking the picked ones pending is one step under s.mu, so files.read calls running at once can't together read
+// past the cap. Default order: never tried, in file and section order; then failed ones with tries left. A section
+// another files.read is reading isn't taken.
+func (s *filesState) pick(file int, secs []int, limit, capParts int) ([]secRef, error) {
 	limit = min(limit, maxSectionsPerRead)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if capParts > 0 {
+		if limit = min(limit, capParts-s.attemptsLocked()); limit <= 0 {
+			return nil, errFileCap
+		}
+	}
 	if file < 0 || file > len(s.files) {
 		return nil, fmt.Errorf("there's no file %d (the task has %d)", file, len(s.files))
 	}
@@ -602,6 +617,11 @@ func (s *filesState) done(r secRef, ok bool, injected int) {
 func (s *filesState) attempts() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.attemptsLocked()
+}
+
+// attemptsLocked is attempts with s.mu held.
+func (s *filesState) attemptsLocked() int {
 	n := 0
 	for _, f := range s.files {
 		for _, st := range f.state {
@@ -804,9 +824,9 @@ func (g *Guard) filesAction(ctx context.Context, ti *harness.TaskInfo, id string
 			break
 		}
 		limit := maxSectionsPerRead
-		if t.def.FileParts > 0 {
+		if t.def.FileParts > 0 { // early, so a capped read opens no stored file; pick checks again, atomically
 			if limit = min(limit, t.def.FileParts-t.files.attempts()); limit <= 0 {
-				out.content = errorJSON(fmt.Sprintf("%s: this task has read its %d parts of the files, so nothing more is read. Don't call files_read again: work from what you have (Tacy lists the parts not read after your answer).", FileCapDenied, t.def.FileParts))
+				out.content = fileCapMessage(t.def.FileParts)
 				break
 			}
 		}
@@ -814,7 +834,11 @@ func (g *Guard) filesAction(ctx context.Context, ti *harness.TaskInfo, id string
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		refs, err := t.files.pick(a.File, a.Parts, limit)
+		refs, err := t.files.pick(a.File, a.Parts, limit, t.def.FileParts)
+		if errors.Is(err, errFileCap) {
+			out.content = fileCapMessage(t.def.FileParts)
+			break
+		}
 		if err != nil {
 			out.content = errorJSON(err.Error())
 			break

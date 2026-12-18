@@ -121,18 +121,40 @@ func (r *raw) hello() {
 	}
 }
 
-// fatal expects an error frame with code, then the connection closing.
-func (r *raw) fatal(code string) {
+// fatal expects an error frame with code, then the connection closing, and returns the error.
+func (r *raw) fatal(code string) *harness.Error {
 	r.t.Helper()
 	e := r.next()
 	if e.Type != harness.TypeError || e.Error.Code != code {
 		r.t.Fatalf("got %s %v, want error %s", e.Type, e.Error, code)
 	}
+	r.eof()
+	return e.Error
+}
+
+// eof expects the connection to close with no frame before it.
+func (r *raw) eof() {
+	r.t.Helper()
 	r.c.SetReadDeadline(time.Now().Add(wait))
-	if _, err := harness.ReadFrame(r.c, harness.MaxFrame); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) &&
+	if b, err := harness.ReadFrame(r.c, harness.MaxFrame); !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) &&
 		!strings.Contains(fmt.Sprint(err), "reset") {
-		r.t.Fatalf("connection not closed after error: %v", err)
+		r.t.Fatalf("connection not closed: %q %v", b, err)
 	}
+}
+
+// nextOrNone is the next frame if one comes within d, else nil.
+func (r *raw) nextOrNone(d time.Duration) *harness.Envelope {
+	r.t.Helper()
+	r.c.SetReadDeadline(time.Now().Add(d))
+	b, err := harness.ReadFrame(r.c, harness.MaxFrame)
+	if err != nil {
+		return nil
+	}
+	e, _, err := harness.Decode(b, harness.FromRuntime)
+	if err != nil {
+		r.t.Fatalf("the runtime sent a frame its own decoder refuses: %v", err)
+	}
+	return e
 }
 
 // start waits for the task's start frame.
@@ -365,13 +387,80 @@ func RunRuntime(t *testing.T, newTarget func(testing.TB) Target) {
 		}
 	})
 
-	t.Run("unknown task", func(t *testing.T) {
-		tg, r := connected(t)
-		r.expect(action("nope", "a1", "test.echo", `{}`), "nope", "a1", harness.CodeUnknownTask)
-		r.expect(action("t1", "a1", "test.echo", `{}`), "t1", "a1", "") // the connection survives
-		if tg.ActionRuns("nope", "test.echo") != 0 {
-			t.Error("ran for an unknown task")
+	// One task per brain (the per-task sandbox design): a connection serves one task for its life. A frame naming any other task closes
+	// the connection with protocol, the same error for a task that exists (another brain's) and one that doesn't,
+	// and nothing runs. The connection's own task isn't lost: a new brain resumes it.
+	t.Run("one task per connection", func(t *testing.T) {
+		tg, r := connect(t)
+		tg.ScriptModel(harness.Calls(call("c1", "test.echo", `{}`)))
+		r.hello()
+		r2 := &raw{t: t, c: tg.Dial(t)}
+		r2.hello()
+		for _, id := range []string{"t1", "t2"} {
+			if err := tg.Start(id, Task("test.echo")); err != nil {
+				t.Fatal(err)
+			}
 		}
+		first, second := r.next(), r2.next() // each brain gets one start, of a different task
+		if first.Type != harness.TypeStart || second.Type != harness.TypeStart || first.Task == second.Task {
+			t.Fatalf("starts: %s %s, %s %s", first.Type, first.Task, second.Type, second.Task)
+		}
+		mine := first.Task
+		r.expect(modelCall(mine, "m0"), mine, "m0", "")
+		r.expect(action(mine, "a1", "test.echo", `{}`), mine, "a1", "")
+		r.expect(`{"type":"done","task":"`+mine+`","id":"d1","body":{"outcome":"succeeded","text":"ok"}}`, mine, "d1", "")
+		r.eof() // its task ended: the connection closes and never gets another task
+		if err := tg.Start("t3", Task("test.echo")); err != nil {
+			t.Fatal(err)
+		}
+		r3 := &raw{t: t, c: tg.Dial(t)}
+		r3.hello()
+		r3.start("t3")
+		r2.c.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		if b, err := harness.ReadFrame(r2.c, harness.MaxFrame); err == nil {
+			t.Fatalf("a busy brain got another frame: %s", b)
+		}
+	})
+	t.Run("another task closes the connection", func(t *testing.T) {
+		var msgs []string
+		for _, other := range []string{"nope", "t2"} { // a task that doesn't exist, another brain's task
+			tg, r := connected(t)
+			if err := tg.Start("t2", Task("test.echo")); err != nil {
+				t.Fatal(err)
+			}
+			r2 := &raw{t: t, c: tg.Dial(t)}
+			r2.hello()
+			r2.start("t2")
+			r.send(action(other, "a1", "test.echo", `{}`))
+			msgs = append(msgs, r.fatal(harness.CodeProtocol).Message)
+			if tg.ActionRuns(other, "test.echo") != 0 || tg.ActionRuns("t1", "test.echo") != 0 {
+				t.Errorf("%s: an action ran", other)
+			}
+			r2.expect(modelCall("t2", "m0"), "t2", "m0", "") // the other brain goes on
+			r3 := &raw{t: t, c: tg.Dial(t)}                  // and t1 resumes in a new brain
+			r3.hello()
+			if st := r3.start("t1"); st.Attempt != 2 {
+				t.Errorf("%s: t1 resumed at attempt %d, want 2", other, st.Attempt)
+			}
+		}
+		if msgs[0] != msgs[1] || strings.Contains(msgs[0], "nope") || strings.Contains(msgs[1], "t2") {
+			t.Errorf("the answers tell the two apart or name the task: %q, %q", msgs[0], msgs[1])
+		}
+	})
+	t.Run("a ready brain names a task", func(t *testing.T) {
+		tg, r := connect(t)
+		r.hello()
+		r2 := &raw{t: t, c: tg.Dial(t)}
+		r2.hello()
+		if err := tg.Start("t1", Task("test.echo")); err != nil {
+			t.Fatal(err)
+		}
+		ready := r2 // the other one got t1
+		if e := r.nextOrNone(200 * time.Millisecond); e == nil {
+			ready = r
+		}
+		ready.send(modelCall("t1", "m0"))
+		ready.fatal(harness.CodeProtocol)
 	})
 
 	t.Run("not allowed", func(t *testing.T) {
@@ -485,11 +574,11 @@ func RunRuntime(t *testing.T, newTarget func(testing.TB) Target) {
 		}
 	})
 
+	// done is answered, then the connection closes: nothing more runs for the task, and the brain gets no other.
 	t.Run("after done", func(t *testing.T) {
 		tg, r := connected(t)
 		r.expect(`{"type":"done","task":"t1","id":"d1","body":{"outcome":"succeeded","text":"ok"}}`, "t1", "d1", "")
-		r.expect(action("t1", "a1", "test.echo", `{}`), "t1", "a1", harness.CodeTaskClosed)
-		r.expect(checkpoint("t1", "c1", 1, 0), "t1", "c1", harness.CodeTaskClosed)
+		r.eof()
 		if tg.ActionRuns("t1", "test.echo") != 0 {
 			t.Error("ran after done")
 		}

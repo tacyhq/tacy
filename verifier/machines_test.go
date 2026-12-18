@@ -439,9 +439,10 @@ func TestNoRegistryCertWhileOnPhala(t *testing.T) {
 			t.Fatalf("%s without dstack-gcp: %+v", name, info)
 		}
 		l.Platforms = []string{"dstack", PlatformDstackGCP}
-		// Taken, but the Google certificate counts only once dstack-gcp does (its 24 h delay, review2 L1).
+		// Taken, and the Google certificate counts as dstack-gcp does: at once on a device with no record (generation
+		// 4); after a list without it, a day later (review2 L1, TestReview2GoogleCertWaitsForPlatform).
 		var s TrustState
-		if info := s.Take(signedList(t, admin, l), 0, listNow); !info.OK || len(info.Machines) != 1 {
+		if info := s.Take(signedList(t, admin, l), 0, listNow); !info.OK || len(info.Machines) != 2 {
 			t.Fatalf("%s with the fallback named: %+v", name, info)
 		}
 		if _, info := s.Apply(Policy{}, listNow.Add(safety.TrustDelay)); info == nil || !info.OK || len(info.Machines) != 2 {

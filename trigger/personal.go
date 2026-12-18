@@ -36,6 +36,12 @@ type HolderStore interface {
 type HolderDirectory struct {
 	Firm  string
 	Store HolderStore
+	// Check, when set, refuses a holder record whose key the space doesn't accept (agentd on the shared VM:
+	// runauth.CheckHolderKey, a tagged space id that isn't made from that key; the per-task sandbox design §5). Such a record is answered
+	// as none (identity.ErrNotHolder), so a schedule another identity installed under someone's tagged id on a
+	// release before the check neither verifies at load nor fires (its sponsor is checked at each tick), while the
+	// cleanup at load only reports it (go-live review v0.24.0 M1). Nothing is deleted here.
+	Check func(space string, key []byte) error
 }
 
 var _ identity.Directory = (*HolderDirectory)(nil)
@@ -52,7 +58,14 @@ func (d *HolderDirectory) Key(firm, space, id string) (ed25519.PublicKey, error)
 	if h == nil {
 		return nil, identity.ErrNotHolder
 	}
-	return identity.ParseKey(h.Key)
+	k, err := identity.ParseKey(h.Key)
+	if err != nil {
+		return nil, err
+	}
+	if d.Check != nil && d.Check(space, k) != nil {
+		return nil, identity.ErrNotHolder
+	}
+	return k, nil
 }
 
 // MemHolders is an in-memory HolderStore.

@@ -61,8 +61,8 @@ func TestUnlockdRules(t *testing.T) {
 	}
 	bad := map[string]string{}
 	// agentd mounts dstack's socket again (it could make its own quotes).
-	bad["dstack socket on agentd"] = strings.Replace(compose, "      - runnersock:/run/tacy/runner\n      - agentsock:/run/tacy/agent\n",
-		"      - /var/run/dstack.sock:/var/run/dstack.sock\n      - runnersock:/run/tacy/runner\n      - agentsock:/run/tacy/agent\n", 1)
+	bad["dstack socket on agentd"] = strings.Replace(compose, "      - runnersock-27:/run/tacy/runner-27\n      - agentsock:/run/tacy/agent\n",
+		"      - /var/run/dstack.sock:/var/run/dstack.sock\n      - runnersock-27:/run/tacy/runner-27\n      - agentsock:/run/tacy/agent\n", 1)
 	// unlockd with a network.
 	i, j := svc("unlockd")
 	u := compose[i:j]

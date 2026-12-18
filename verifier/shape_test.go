@@ -1,8 +1,14 @@
 package verifier
 
 import (
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // Review 2, M1 and L2 (a research note): a release with unlockd must be exactly the shape
@@ -33,6 +39,10 @@ func edit(t *testing.T, compose, old, new string) string {
 	return strings.Replace(compose, old, new, 1)
 }
 
+// sectionEnd is the end of the section that starts at i (a service or a top-level key): the next line at its
+// indentation or less.
+var sectionEnd = regexp.MustCompile(`\n(  )?[^ \n]`)
+
 // inService is compose with old replaced by new once inside service svc's section.
 func inService(t *testing.T, compose, svc, old, new string) string {
 	t.Helper()
@@ -41,10 +51,8 @@ func inService(t *testing.T, compose, svc, old, new string) string {
 		t.Fatalf("no service %s", svc)
 	}
 	j := len(compose)
-	for _, next := range []string{"\n  setup:", "\n  agentd:", "\n  runner:", "\n  agentvm:", "\n  vaultd:", "\n  unlockd:", "\nvolumes:"} {
-		if m := strings.Index(compose[i+1:], next); m >= 0 && i+1+m < j {
-			j = i + 1 + m
-		}
+	if m := sectionEnd.FindStringIndex(compose[i+1:]); m != nil {
+		j = i + 1 + m[0]
 	}
 	sec := compose[i:j]
 	if !strings.Contains(sec, old) {
@@ -80,9 +88,9 @@ func TestReviewProbeComposesRefused(t *testing.T) {
 	c := edit(t, base, `"-tunnel-uid", "10006"`, `"-tunnel-uid", "10003", "-gatewayd-uid", "10002"`)
 	// D: vaultd with the default network (a second network_mode key: also a duplicate).
 	d := edit(t, base, "  vaultd:\n    image:", "  vaultd:\n    network_mode: bridge\n    image:")
-	// E: setup makes the vault directory 0777 and the runner runs as gatewayd's uid.
+	// E: setup makes the vault directory 0777 and a runner runs as gatewayd's uid.
 	e := edit(t, base, "/run/tacy/vault=10002:10001:0750", "/run/tacy/vault=10002:10001:0777")
-	e = edit(t, e, `user: "10004:10003"`, `user: "10001:10001"`)
+	e = edit(t, e, `user: "20000:10003"`, `user: "10001:10001"`)
 	// F: agentvm with the launcher's capabilities but no user (the image's default).
 	f := edit(t, base, "    user: \"0:0\"\n    read_only: true\n    cap_drop: [ALL]\n    cap_add: [SETGID, SETUID]", "    read_only: true\n    cap_drop: [ALL]\n    cap_add: [SETGID, SETUID]")
 	// G: agentvm with SSL_CERT_FILE=/proc/self/cmdline and a PEM CA as an extra argument.
@@ -151,7 +159,7 @@ func TestReleaseShapeAllowlist(t *testing.T) {
 		"agentd extra_hosts":         inService(t, base, "agentd", "    read_only: true\n", "    read_only: true\n    extra_hosts: [\"chat.tacy.io:10.0.0.1\"]\n"),
 		"agentd working_dir":         inService(t, base, "agentd", "    read_only: true\n", "    read_only: true\n    working_dir: /run\n"),
 		"agentd volume rw elsewhere": inService(t, base, "agentd", "      - agentsock:/run/tacy/agent\n", "      - agentsock:/run/tacy/agent\n      - vaultsock:/run/tacy/vault\n"),
-		"agentd volume :ro removed":  inService(t, base, "agentd", "      - runnersock:/run/tacy/runner\n", "      - runnersock:/run/tacy/runner:rw\n"),
+		"agentd volume :ro removed":  inService(t, base, "agentd", "      - runnersock-00:/run/tacy/runner-00\n", "      - runnersock-00:/run/tacy/runner-00:rw\n"),
 		"agentvm extra tmpfs":        edit(t, base, `"/run/tunnel:size=1m,mode=0750,uid=10001,gid=10006"]`, `"/run/tunnel:size=1m,mode=0777,uid=10001,gid=10006"]`),
 		"agentvm cap_add more":       edit(t, base, "cap_add: [SETGID, SETUID]", "cap_add: [SETGID, SETUID, NET_BIND_SERVICE]"),
 		"agentvm entrypoint":         edit(t, base, `entrypoint: ["/tacy/gatewayd"]`, `entrypoint: ["/tacy/gatewayd", "-listen", ":8080"]`),
@@ -256,4 +264,284 @@ func TestShapeAccessPinAndDiagFlag(t *testing.T) {
 			t.Errorf("%s: the release shape took it", name)
 		}
 	}
+}
+
+// v023Compose is v0.23.0's compose as released and live today (tacyhq/tacy v0.23.0, sha256 9e8c80cd…, tunnel slot
+// b): the one runner of v0.23.x's form.
+func v023Compose(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("../testdata/compose-v0.23.0.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha256hex(string(b)) != "9e8c80cd056d69e5433b924fcd944439952cec743981fc11290f1bb0f95f5aca" {
+		t.Fatal("testdata/compose-v0.23.0.yaml isn't v0.23.0's compose")
+	}
+	return b
+}
+
+// Clients and holders of this build take both runner forms (the per-task sandbox design §9: they ship before the VM release): v0.23.0's
+// compose, as released, passes every production check, and its one runner keeps its exact shape: a looser limit, a
+// second sandbox flag, another uid, the per-task form's flags or a per-task runner beside it are each refused.
+func TestReleaseShapeV023(t *testing.T) {
+	base := string(v023Compose(t))
+	if err := ReleaseShape(base); err != nil {
+		t.Fatalf("v0.23.0: %v", err)
+	}
+	if _, err := ComposeImages(base); err != nil {
+		t.Fatalf("v0.23.0, ComposeImages: %v", err)
+	}
+	if _, err := ComposeImages(string(kmsComposeOf(t, []byte(base)))); err != nil {
+		t.Fatalf("v0.23.0's KMS fallback form: %v", err)
+	}
+	runner := `"-dir", "/run/runner", "-platform", "systrap", "-rootless"]`
+	for name, c := range map[string]string{
+		"runner memory 1g":           inService(t, base, "runner", "    mem_limit: 640m\n", "    mem_limit: 1g\n"),
+		"runner swap":                inService(t, base, "runner", "    memswap_limit: 640m\n", "    memswap_limit: 1280m\n"),
+		"runner threads 1024":        inService(t, base, "runner", "    pids_limit: 512\n", "    pids_limit: 1024\n"),
+		"runner -max 8":              edit(t, base, runner, `"-dir", "/run/runner", "-platform", "systrap", "-rootless", "-max", "8"]`),
+		"runner as agentd":           inService(t, base, "runner", `user: "10004:10003"`, `user: "10003:10003"`),
+		"runner -one-life":           edit(t, base, runner, `"-dir", "/run/runner", "-platform", "systrap", "-rootless", "-max", "1", "-one-life"]`),
+		"runner ipc private":         inService(t, base, "runner", "    mem_limit: 640m\n", "    ipc: private\n    mem_limit: 640m\n"),
+		"runner cpu_shares":          inService(t, base, "runner", "    mem_limit: 640m\n", "    cpu_shares: 1024\n    mem_limit: 640m\n"),
+		"agentd -runners beside":     edit(t, base, `"-runner-socket", "/run/tacy/runner/runner.sock", `, `"-runner-socket", "/run/tacy/runner/runner.sock", "-runners", "28", `),
+		"runner's tmpfs 0777":        inService(t, base, "runner", "size=64m,mode=0700", "size=64m,mode=0777"),
+		"a per-task runner beside":   edit(t, base, "  agentvm:\n", runnerBlock(t, string(composeYAML(t)), "runner-00")+"  agentvm:\n"),
+		"the brain's root as -brain": edit(t, base, `"-brain", "/tacy/brain"`, `"-brain-root", "/tacy/brain"`),
+	} {
+		if c == base {
+			t.Fatalf("%s: the edit didn't apply", name)
+		}
+		refusedEverywhere(t, name, c)
+	}
+}
+
+// runnerBlock is service svc's section of compose, header included.
+func runnerBlock(t *testing.T, compose, svc string) string {
+	t.Helper()
+	i := strings.Index(compose, "\n  "+svc+":\n")
+	if i < 0 {
+		t.Fatalf("no service %s", svc)
+	}
+	m := sectionEnd.FindStringIndex(compose[i+1:])
+	return compose[i+1 : i+1+m[0]+1]
+}
+
+// The per-task form (the per-task sandbox design §3, §7), as cmd/compose writes it (compose.yaml, both key modes), passes; each runner's
+// exact fields are exact and its tunables bounded and the same in every runner. Each deviation is refused by every
+// production verifier: a runner too many or too few for agentd's -runners, a shared socket volume (or one another
+// service mounts), another uid or group, a looser or missing limit, swap, private IPC dropped or shared, -one-life
+// or -max 1 missing, the brain's root writable (a copy, or a path in the runner's tmpfs), another image, and agentd's
+// or setup's runner parts changed.
+func TestReleaseShapeRunners(t *testing.T) {
+	base := string(composeYAML(t))
+	if err := ReleaseShape(base); err != nil {
+		t.Fatalf("compose.yaml: %v", err)
+	}
+	if _, err := ComposeImages(string(fallbackCompose(t))); err != nil {
+		t.Fatalf("its KMS fallback form: %v", err)
+	}
+	last := runnerBlock(t, base, "runner-27")
+	extra := strings.NewReplacer("runner-27", "runner-28", "20027", "20028", "runnersock-27", "runnersock-28").Replace(last)
+	r3 := func(old, new string) string { return inService(t, base, "runner-03", old, new) }
+	cmd03 := `"-max", "1", "-one-life"]`
+	img := regexp.MustCompile(`image: ghcr.io/tacyhq/tacy/runnerd@sha256:[0-9a-f]{64}`).FindString(base)
+	cases := map[string]string{
+		// The count against agentd's -runners.
+		"a runner too many":                 edit(t, base, "  agentvm:\n", extra+"  agentvm:\n"),
+		"a runner too few":                  edit(t, base, last, ""),
+		"a runner too few, its volume gone": strings.Replace(edit(t, base, last, ""), "  runnersock-27:\n    driver_opts:\n      type: tmpfs\n      device: tmpfs\n      o: \"size=1m,uid=20027,gid=10003,mode=0750\"\n", "", 1),
+		"agentd -runners 27":                edit(t, base, `"-runners", "28"`, `"-runners", "27"`),
+		"agentd -runners 29":                edit(t, base, `"-runners", "28"`, `"-runners", "29"`),
+		"a runner renamed runner-7":         edit(t, base, "\n  runner-07:\n", "\n  runner-7:\n"),
+		"a runner renamed runner-30":        edit(t, base, "\n  runner-27:\n", "\n  runner-30:\n"),
+		"one runner beside them":            edit(t, base, "  agentvm:\n", strings.Replace(last, "  runner-27:\n", "  runner:\n", 1)+"  agentvm:\n"),
+		// Socket volumes: one per runner, mounted by it, agentd and setup only.
+		"a shared socket volume":       r3("runnersock-03:/run/tacy/runner", "runnersock-02:/run/tacy/runner"),
+		"two socket volumes":           r3("      - runnersock-03:/run/tacy/runner\n", "      - runnersock-03:/run/tacy/runner\n      - runnersock-02:/run/tacy/runner2\n"),
+		"vaultd mounts a runner's":     inService(t, base, "vaultd", "      - vaultsock:/run/tacy/vault\n", "      - vaultsock:/run/tacy/vault\n      - runnersock-03:/run/tacy/runner-03\n"),
+		"the volume mode 0770":         edit(t, base, `o: "size=1m,uid=20003,gid=10003,mode=0750"`, `o: "size=1m,uid=20003,gid=10003,mode=0770"`),
+		"the volume another uid":       edit(t, base, `o: "size=1m,uid=20003,gid=10003,mode=0750"`, `o: "size=1m,uid=20002,gid=10003,mode=0750"`),
+		"agentd mounts it elsewhere":   inService(t, base, "agentd", "runnersock-03:/run/tacy/runner-03\n", "runnersock-03:/run/tacy/runner-04\n"),
+		"setup makes it 0777":          edit(t, base, `"/run/tacy/runner-03=20003:10003:0750"`, `"/run/tacy/runner-03=20003:10003:0777"`),
+		"setup makes it another uid's": edit(t, base, `"/run/tacy/runner-03=20003:10003:0750"`, `"/run/tacy/runner-03=20004:10003:0750"`),
+		// uids and groups.
+		"a runner as the next one's uid": r3(`user: "20003:10003"`, `user: "20004:10003"`),
+		"a runner as agentd":             r3(`user: "20003:10003"`, `user: "10003:10003"`),
+		"a runner as root":               r3(`user: "20003:10003"`, `user: "0:10003"`),
+		"a runner in another group":      r3(`user: "20003:10003"`, `user: "20003:20003"`),
+		"a runner joins a group":         r3("    ipc: private\n", "    ipc: private\n    group_add: [\"10001\"]\n"),
+		"agentd -runner-uid 10004":       edit(t, base, `"-runner-uid", "20000"`, `"-runner-uid", "10004"`),
+		"agentd -runner-dir /tmp":        edit(t, base, `"-runner-dir", "/run/tacy"`, `"-runner-dir", "/tmp"`),
+		"agentd -runner-socket beside":   edit(t, base, `"-runners", "28", `, `"-runner-socket", "/run/tacy/runner-00/runner.sock", "-runners", "28", `),
+		// Limits: bounded, the same in every runner, no swap.
+		"memory above 1 GiB":            strings.ReplaceAll(base, "    mem_limit: 256m\n    memswap_limit: 256m\n", "    mem_limit: 2048m\n    memswap_limit: 2048m\n"),
+		"memory as 1g":                  strings.ReplaceAll(base, "    mem_limit: 256m\n    memswap_limit: 256m\n", "    mem_limit: 1g\n    memswap_limit: 1g\n"),
+		"one runner's memory larger":    r3("    mem_limit: 256m\n    memswap_limit: 256m\n", "    mem_limit: 512m\n    memswap_limit: 512m\n"),
+		"swap":                          r3("    memswap_limit: 256m\n", "    memswap_limit: 512m\n"),
+		"no memory limit":               r3("    mem_limit: 256m\n    memswap_limit: 256m\n", ""),
+		"threads 1024":                  strings.ReplaceAll(base, "    pids_limit: 128\n", "    pids_limit: 1024\n"),
+		"threads unlimited":             strings.ReplaceAll(base, "    pids_limit: 128\n", "    pids_limit: -1\n"),
+		"threads as a string":           strings.ReplaceAll(base, "    pids_limit: 128\n", "    pids_limit: \"128\"\n"),
+		"one runner more threads":       r3("    pids_limit: 128\n", "    pids_limit: 256\n"),
+		"no thread limit":               r3("    pids_limit: 128\n", ""),
+		"a runner's CPU weight 65536":   strings.ReplaceAll(base, "    cpu_shares: 1024\n", "    cpu_shares: 65536\n"),
+		"one runner's CPU weight":       r3("    cpu_shares: 1024\n", "    cpu_shares: 2048\n"),
+		"agentd's CPU weight 2":         inService(t, base, "agentd", "    cpu_shares: 4096\n", "    cpu_shares: 2\n"),
+		"gatewayd without a CPU weight": edit(t, base, "    cpu_shares: 8192\n", ""),
+		"runsc's tmpfs 512m":            strings.ReplaceAll(base, ":exec,size=32m,", ":exec,size=512m,"),
+		"runsc's tmpfs 0777":            r3(":exec,size=32m,mode=0700,", ":exec,size=32m,mode=0777,"),
+		"runsc's tmpfs another uid":     r3(",mode=0700,uid=20003,gid=10003", ",mode=0700,uid=20002,gid=10003"),
+		"runsc's tmpfs, no size":        r3("/run/runner:exec,size=32m,", "/run/runner:exec,"),
+		"/tmp 1g":                       strings.ReplaceAll(base, `"/tmp:size=16m"`, `"/tmp:size=1024m"`),
+		"/tmp exec":                     r3(`"/tmp:size=16m"`, `"/tmp:exec,size=16m"`),
+		"another tmpfs":                 r3(`"/tmp:size=16m"]`, `"/tmp:size=16m", "/run/tacy/x:size=1m"]`),
+		// IPC.
+		"ipc shareable": r3("    ipc: private\n", "    ipc: shareable\n"),
+		"ipc host":      r3("    ipc: private\n", "    ipc: host\n"),
+		"ipc of agentd": r3("    ipc: private\n", "    ipc: service:agentd\n"),
+		"no ipc":        r3("    ipc: private\n", ""),
+		// runnerd: one sandbox per container life, the brain's root from the image.
+		"no -one-life":                  r3(cmd03, `"-max", "1"]`),
+		"-max 4":                        r3(cmd03, `"-max", "4", "-one-life"]`),
+		"no -max":                       r3(cmd03, `"-one-life"]`),
+		"-one-life=false":               r3(cmd03, `"-max", "1", "-one-life=false"]`),
+		"a flag after -one-life":        r3(cmd03, `"-max", "1", "-one-life", "-max", "2"]`),
+		"the brain copied (-brain)":     r3(`"-brain-root", "/tacy/brain-root"`, `"-brain", "/tacy/brain"`),
+		"the brain's root in the tmpfs": r3(`"-brain-root", "/tacy/brain-root"`, `"-brain-root", "/run/runner/brain-root"`),
+		"the brain's root in /tmp":      r3(`"-brain-root", "/tacy/brain-root"`, `"-brain-root", "/tmp"`),
+		"another brain in one runner":   r3(`"-brain-sha256", "`, `"-brain-sha256", "`+strings.Repeat("ab", 32)+`", "-x", "`),
+		"another brain hash in one":     regexp.MustCompile(`("-brain-sha256", ")[0-9a-f]{64}(", "-dir", "/run/runner", "-platform", "systrap", "-rootless", "-max", "1", "-one-life"\]\n  runner-04:)`).ReplaceAllString(base, "${1}"+strings.Repeat("ab", 32)+"${2}"),
+		"another agent uid":             r3(`"-agent-uid", "10003"`, `"-agent-uid", "10001"`),
+		"another socket":                r3(`"-socket", "/run/tacy/runner/runner.sock"`, `"-socket", "/run/tacy/runner/other.sock"`),
+		"the ptrace platform":           r3(`"-platform", "systrap"`, `"-platform", "ptrace"`),
+		"not rootless":                  r3(`"-rootless", `, ``),
+		"hands in a runner":             r3(cmd03, `"-max", "1", "-one-life", "-hands-rootfs", "/tacy/hands"]`),
+		// The container itself.
+		"another image":        r3(img, strings.Replace(img, "runnerd@sha256:", "runnerd@sha256:"+strings.Repeat("0", 8), 1)[:len(img)]),
+		"agentd's image":       r3("image: ghcr.io/tacyhq/tacy/runnerd@", "image: ghcr.io/tacyhq/tacy/agentd@"),
+		"a network":            r3("    network_mode: none\n", ""),
+		"a capability":         r3("    cap_drop: [ALL]\n", "    cap_drop: [ALL]\n    cap_add: [SYS_PTRACE]\n"),
+		"no no-new-privileges": r3(`security_opt: ["no-new-privileges:true", "seccomp:unconfined"]`, `security_opt: ["seccomp:unconfined"]`),
+		"apparmor unconfined":  r3(`"seccomp:unconfined"]`, `"seccomp:unconfined", "apparmor:unconfined"]`),
+		"writable root":        r3("    read_only: true\n", "    read_only: false\n"),
+		"restart always":       r3("    restart: unless-stopped\n", "    restart: always\n"),
+		"restart no":           r3("    restart: unless-stopped\n", "    restart: \"no\"\n"),
+		"pid host":             r3("    ipc: private\n", "    ipc: private\n    pid: host\n"),
+		"pid of runner-02":     r3("    ipc: private\n", "    ipc: private\n    pid: service:runner-02\n"),
+		"an environment":       r3("    ipc: private\n", "    ipc: private\n    environment:\n      GOMEMLIMIT: 1GiB\n"),
+		"stop_grace_period":    r3("    ipc: private\n", "    ipc: private\n    stop_grace_period: 1h\n"),
+		"logging":              r3("      driver: none\n", "      driver: json-file\n"),
+	}
+	for name, c := range cases {
+		if c == base {
+			t.Fatalf("%s: the edit didn't apply", name)
+		}
+		refusedEverywhere(t, name, c)
+		if err := ReleaseShape(c); err == nil {
+			t.Errorf("%s: the release shape took it", name)
+		}
+	}
+	// The tunables within their bounds, the same in every runner: taken (a VM release alone may tune them).
+	tuned := strings.NewReplacer("    mem_limit: 256m\n    memswap_limit: 256m\n", "    mem_limit: 512m\n    memswap_limit: 512m\n",
+		"    pids_limit: 128\n", "    pids_limit: 256\n", "    cpu_shares: 1024\n", "    cpu_shares: 512\n", ":exec,size=32m,", ":exec,size=64m,",
+		`"/tmp:size=16m"`, `"/tmp:size=8m"`, "    cpu_shares: 8192\n", "    cpu_shares: 16384\n").Replace(base)
+	if tuned == base {
+		t.Fatal("tuned: no edit applied")
+	}
+	if _, err := ComposeImages(tuned); err != nil {
+		t.Fatalf("tuned within the bounds: %v", err)
+	}
+}
+
+// The runner count is a tunable from MinRunners to MaxRunners, equal to agentd's -runners, with every runner, its
+// volume, agentd's and setup's mounts and setup's directories there: 8, 29 and 40 are taken, 7 and 41 refused.
+func TestReleaseShapeRunnerCount(t *testing.T) {
+	base := string(composeYAML(t))
+	for n, ok := range map[int]bool{MinRunners - 1: false, MinRunners: true, 27: true, 29: true, MaxRunners: true, MaxRunners + 1: false} {
+		c := withRunners(t, base, n)
+		_, err := ComposeImages(c)
+		if (err == nil) != ok {
+			t.Errorf("%d runners: %v", n, err)
+		}
+		if ok {
+			if f := SandboxFacts(c); !strings.HasSuffix(f["brain sandbox"], ", one per task, own uid and limits") {
+				t.Errorf("%d runners: facts %v", n, f)
+			}
+		}
+	}
+	// The same compose as YAML's block forms (re-encoded): the shape reads the tree, not the text.
+	if _, err := ComposeImages(withRunners(t, base, 28)); err != nil {
+		t.Fatalf("compose.yaml re-encoded: %v", err)
+	}
+}
+
+// withRunners is compose (cmd/compose's per-task form) re-encoded with n runners made from runner-00: each its uid,
+// tmpfs owner and socket volume; agentd's -runners, mounts, setup's mounts and directories to match.
+func withRunners(t *testing.T, compose string, n int) string {
+	t.Helper()
+	var doc map[string]any
+	if err := yaml.Unmarshal([]byte(compose), &doc); err != nil {
+		t.Fatal(err)
+	}
+	svcs, vols := doc["services"].(map[string]any), doc["volumes"].(map[string]any)
+	tmpl, _ := yaml.Marshal(svcs["runner-00"])
+	for k := range svcs {
+		if RunnerContainer(k) {
+			delete(svcs, k)
+		}
+	}
+	for k := range vols {
+		if strings.HasPrefix(k, "runnersock-") {
+			delete(vols, k)
+		}
+	}
+	var mounts, dirs []any
+	for k := range n {
+		nn, uid := fmt.Sprintf("%02d", k), strconv.Itoa(RunnerUIDBase+k)
+		s := strings.NewReplacer("uid=20000,", "uid="+uid+",", "20000:10003", uid+":10003", "runnersock-00", "runnersock-"+nn).Replace(string(tmpl))
+		var r map[string]any
+		if err := yaml.Unmarshal([]byte(s), &r); err != nil {
+			t.Fatal(err)
+		}
+		svcs["runner-"+nn] = r
+		vols["runnersock-"+nn] = map[string]any{"driver_opts": map[string]any{"type": "tmpfs", "device": "tmpfs", "o": "size=1m,uid=" + uid + ",gid=10003,mode=0750"}}
+		mounts = append(mounts, "runnersock-"+nn+":/run/tacy/runner-"+nn)
+		dirs = append(dirs, "-dir", "/run/tacy/runner-"+nn+"="+uid+":10003:0750")
+	}
+	// splice replaces the runner items of l (from the first to the last) with items.
+	splice := func(l []any, runner func(i int) bool, items []any) []any {
+		first, last := -1, -1
+		for i := range l {
+			if runner(i) {
+				if first < 0 {
+					first = i
+				}
+				last = i
+			}
+		}
+		out := append(append([]any(nil), l[:first]...), items...)
+		return append(out, l[last+1:]...)
+	}
+	isMount := func(l []any) func(int) bool {
+		return func(i int) bool { return strings.HasPrefix(fmt.Sprint(l[i]), "runnersock-") }
+	}
+	setup, agentd := svcs["setup"].(map[string]any), svcs["agentd"].(map[string]any)
+	setup["volumes"] = splice(setup["volumes"].([]any), isMount(setup["volumes"].([]any)), mounts)
+	agentd["volumes"] = splice(agentd["volumes"].([]any), isMount(agentd["volumes"].([]any)), mounts)
+	sc := setup["command"].([]any)
+	setup["command"] = splice(sc, func(i int) bool {
+		return strings.HasPrefix(fmt.Sprint(sc[i]), "/run/tacy/runner-") || i+1 < len(sc) && strings.HasPrefix(fmt.Sprint(sc[i+1]), "/run/tacy/runner-")
+	}, dirs)
+	ac := agentd["command"].([]any)
+	for i := range ac {
+		if ac[i] == "-runners" {
+			ac[i+1] = strconv.Itoa(n)
+		}
+	}
+	out, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
 }

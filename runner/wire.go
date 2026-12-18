@@ -9,6 +9,10 @@
 // the sandbox's workload exits, runnerd says so ("exited") and closes the connection. agentd can't name a root,
 // mount, flag, uid or limit: profiles are runnerd's. runnerd accepts only agentd's uid (SO_PEERCRED).
 //
+// A one-life runnerd (life.go, the per-task sandbox design §3) takes one connection per container life: its PID 1 holds its side open
+// until the life ends, so agentd sees the runner's side close (Sandbox.Ended) only then, and dials that runner again
+// (Set) only after it and Redial. agentd checks each runner's uid too (Client.UID).
+//
 // Framing as harness/v1 (a 4-byte big-endian length, then one JSON object), strict decoding: unknown members,
 // duplicate names, a bad length or trailing data end the connection. Internal and unfrozen.
 package runner

@@ -241,7 +241,7 @@ func (s *server) notifySet(w http.ResponseWriter, r *http.Request) {
 	if !readCall(w, r, 16<<10, &req) {
 		return
 	}
-	who, ok := s.callWho(w, runauth.NotifyLabel, &req.Where, map[bool]string{true: "on", false: "off"}[req.On])
+	who, ok := s.callWho(w, userFrom(r.Context()), runauth.NotifyLabel, &req.Where, map[bool]string{true: "on", false: "off"}[req.On])
 	if !ok {
 		return
 	}

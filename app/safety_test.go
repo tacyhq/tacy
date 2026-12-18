@@ -170,7 +170,7 @@ func newSafeEnvWith(t *testing.T, o safeOpts, replies ...string) *safeEnv {
 	if o.behindRunner {
 		env := runnertest.Start(t)
 		t.Logf("brain sandbox: %s", env.Kind)
-		go runBrains(ctx, rt, env.Client)
+		go runBrains(ctx, rt, env.Client, runnertest.MaxSandboxes)
 	} else {
 		go localBrain(ctx, rt)
 	}

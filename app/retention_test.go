@@ -32,6 +32,19 @@ func onDisk(t *testing.T, path, marker string) bool {
 	return false
 }
 
+// waitStreamStored waits until a task's whole stream, its done included, is in the queue.
+func waitStreamStored(t *testing.T, h *guard.Host, id string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		if evs, err := h.Events(id); err == nil && len(evs) > 0 && evs[len(evs)-1].Type == "done" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("task %s: its stream's done isn't in the queue", id)
+		}
+	}
+}
+
 // rawQueue opens the queue's file beside its Store (WAL lets both in), as a release before this one would.
 func rawQueue(t *testing.T, path string) *sql.DB {
 	t.Helper()
@@ -91,6 +104,9 @@ func TestTasksPlaintextGoesAfterDelivery(t *testing.T) {
 			t.Fatalf("%q is still in the queue's files after the task ended", mk)
 		}
 	}
+	// Its state ends (the runtime's EndTask) a moment before its stream's last events are written (guard.Host.close
+	// flushes them), so the result is looked for once the stream's done is in the queue.
+	waitStreamStored(t, p2.s.tasks(), tk.Task)
 	if !onDisk(t, path, answer) {
 		t.Fatal("the result went before its starter collected it")
 	}

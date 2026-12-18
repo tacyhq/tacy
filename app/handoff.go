@@ -111,7 +111,8 @@ func collectedMessage(space, identity, task string) []byte {
 	return []byte(collectedLabel + "\n" + space + "\n" + identity + "\n" + task)
 }
 
-// verifyCollected keeps the entries whose signature is by the identity key the space's holder proved.
+// verifyCollected keeps the entries whose signature is by the identity key the space's holder proved; under a tagged
+// space id only the key the id is made from (runauth.CheckHolderKey).
 func (s *server) verifyCollected(in []collectedResult) (ok []trigger.SpaceTask, refused int, err error) {
 	for _, c := range in {
 		h, err := s.holders.Holder(c.Space, c.Identity)
@@ -122,7 +123,8 @@ func (s *server) verifyCollected(in []collectedResult) (ok []trigger.SpaceTask, 
 		if h != nil {
 			key, _ = identity.ParseKey(h.Key)
 		}
-		if key == nil || len(c.Sig) != ed25519.SignatureSize || !ed25519.Verify(key, collectedMessage(c.Space, c.Identity, c.Task), c.Sig) {
+		if key == nil || runauth.CheckHolderKey(c.Space, key) != nil || len(c.Sig) != ed25519.SignatureSize ||
+			!ed25519.Verify(key, collectedMessage(c.Space, c.Identity, c.Task), c.Sig) {
 			refused++
 			continue
 		}

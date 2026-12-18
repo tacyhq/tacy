@@ -93,7 +93,10 @@ func (a *Asker) Call(label string, vmPub []byte, items ...string) (Where, error)
 // first seal key proven for it (trust on first use; agentd also seeds the pins from the holders its schedules
 // recorded before v0.16.0), and every run, search, pictures request or call naming the space with another seal key
 // is refused: someone who knows a space's id can't spend its budget, or fill, change or remove its schedules, with a
-// key of their own.
+// key of their own. A tagged space id (spaceid.go) is its owner's before any pin: check refuses every other identity.
+//
+// New pins are counted per relay tag (the Worker's HMAC of the account and the UTC day, X-Agent-User): at most
+// MaxNewPins a day (the per-task sandbox design §4), and none without a tag, so made-up spaces can't pile up in the sealed state.
 //
 // A rotation (a new seal key generation for the space) moves the pin with a reseal call (POST /spaces/reseal) that
 // proves both keys: the new one as any call's where and who, the old one with its own space proof against this boot's
@@ -101,24 +104,39 @@ func (a *Asker) Call(label string, vmPub []byte, items ...string) (Where, error)
 //
 //	reseal:  "tacy/v2/space-reseal",  old_seal, base64(old_proof)
 //
-// The pin moves only from the key it holds now: a stale or a third key is refused.
+// The pin moves only from the key it holds now: a stale or a third key is refused. A reseal of a space without a pin
+// pins nothing (it answers as before): the space's next call pins the new key on first use, counted.
 const ResealLabel = "tacy/v2/space-reseal"
 
-// ErrSealPinned: the request's seal key isn't the one pinned for its space.
-var ErrSealPinned = errors.New("runauth: the space's seal key isn't the one this VM pinned for it")
+// MaxNewPins is how many spaces one relay tag (one account, one UTC day) may pin on this VM.
+const MaxNewPins = 3
+
+var (
+	// ErrSealPinned: the request's seal key isn't the one pinned for its space.
+	ErrSealPinned = errors.New("runauth: the space's seal key isn't the one this VM pinned for it")
+	// ErrPinTag: the call would pin a new space and carries no relay tag.
+	ErrPinTag = errors.New("tag_required: a space's first call needs the relay's account tag")
+	// ErrPinCap: the relay tag pinned MaxNewPins spaces today.
+	ErrPinCap = errors.New("too_many_spaces: this account started 3 new spaces on this VM today")
+)
+
+// PinDay is the UTC day a new pin is counted in.
+func PinDay(at time.Time) string { return at.UTC().Format(time.DateOnly) }
 
 // PinStore keeps each personal space's pinned seal key (agentd's side file; MemPins in memory).
 type PinStore interface {
-	// PinSeal pins seal for space when the space has no pin yet, and returns the space's pin (seal, or the earlier one).
-	PinSeal(space, seal string, at time.Time) (pinned string, err error)
-	// RepinSeal moves space's pin from old to seal; ErrSealPinned when the pin isn't old. A space without a pin gets
-	// seal.
+	// PinSeal returns space's pin (seal, or the earlier one). A space without one is pinned to seal first, counted
+	// against tag (the relay's account tag) for at's UTC day: ErrPinTag without a tag, ErrPinCap past MaxNewPins.
+	PinSeal(space, seal, tag string, at time.Time) (pinned string, err error)
+	// RepinSeal moves space's pin from old to seal; ErrSealPinned when the pin isn't old. A space without a pin keeps
+	// none (nil).
 	RepinSeal(space, old, seal string, at time.Time) error
 }
 
-// CheckPin pins who's seal key for its space on first use and refuses another one (ErrSealPinned).
-func CheckPin(p PinStore, who Who, now time.Time) error {
-	pinned, err := p.PinSeal(who.Space, who.Seal, now)
+// CheckPin pins who's seal key for its space on first use (counted against tag) and refuses another one
+// (ErrSealPinned).
+func CheckPin(p PinStore, who Who, tag string, now time.Time) error {
+	pinned, err := p.PinSeal(who.Space, who.Seal, tag, now)
 	if err != nil {
 		return err
 	}
@@ -169,11 +187,13 @@ func (a *Asker) Reseal(next *ecdh.PrivateKey, vmPub []byte) (w Where, oldSeal st
 
 // MemPins is an in-memory PinStore.
 type MemPins struct {
-	mu sync.Mutex
-	m  map[string]string
+	mu  sync.Mutex
+	m   map[string]string
+	day string         // the UTC day the counts are for
+	n   map[string]int // new pins per tag on day
 }
 
-func (m *MemPins) PinSeal(space, seal string, _ time.Time) (string, error) {
+func (m *MemPins) PinSeal(space, seal, tag string, at time.Time) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.m == nil {
@@ -182,6 +202,16 @@ func (m *MemPins) PinSeal(space, seal string, _ time.Time) (string, error) {
 	if p, ok := m.m[space]; ok {
 		return p, nil
 	}
+	if tag == "" {
+		return "", ErrPinTag
+	}
+	if d := PinDay(at); d != m.day || m.n == nil {
+		m.day, m.n = d, map[string]int{}
+	}
+	if m.n[tag] >= MaxNewPins {
+		return "", ErrPinCap
+	}
+	m.n[tag]++
 	m.m[space] = seal
 	return seal, nil
 }
@@ -189,10 +219,11 @@ func (m *MemPins) PinSeal(space, seal string, _ time.Time) (string, error) {
 func (m *MemPins) RepinSeal(space, old, seal string, _ time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.m == nil {
-		m.m = map[string]string{}
-	}
-	if p, ok := m.m[space]; ok && p != old {
+	p, ok := m.m[space]
+	switch {
+	case !ok:
+		return nil
+	case p != old:
 		return ErrSealPinned
 	}
 	m.m[space] = seal

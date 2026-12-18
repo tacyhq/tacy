@@ -139,7 +139,7 @@ func (g *recGateway) verify(check func(vm *ecdh.PrivateKey) (runauth.Who, error)
 			return nil, &safety.Error{Code: safety.CodePolicyDenied, Msg: "the identity isn't current in the firm key log"}
 		}
 		v.Member = who.Identity
-	} else if err := g.checkPin(who); err != nil {
+	} else if err := g.checkPin(who, user); err != nil {
 		return nil, err
 	}
 	if err := g.nonces.Claim(nonce, signedAt); err != nil {
@@ -149,11 +149,14 @@ func (g *recGateway) verify(check func(vm *ecdh.PrivateKey) (runauth.Who, error)
 }
 
 // checkPin is runauth.CheckPin on the shared chat VM's personal spaces: a seal key other than the space's pinned one
-// is a policy refusal (403), as a firm space's seal key that isn't its policy's.
-func (g *recGateway) checkPin(who runauth.Who) error {
-	switch err := runauth.CheckPin(g.pins, who, time.Now()); {
+// is a policy refusal (403), as a firm space's seal key that isn't its policy's. A space's first call is counted
+// against the relay's tag user (the per-task sandbox design §4): none, or the day's new spaces used up, is a plain refusal.
+func (g *recGateway) checkPin(who runauth.Who, user string) error {
+	switch err := runauth.CheckPin(g.pins, who, user, time.Now()); {
 	case errors.Is(err, runauth.ErrSealPinned):
 		return &safety.Error{Code: safety.CodePolicyDenied, Msg: "the space's seal key isn't the one this VM pinned for it"}
+	case errors.Is(err, runauth.ErrPinTag), errors.Is(err, runauth.ErrPinCap):
+		return err
 	case err != nil:
 		return errors.New("the space's seal key couldn't be checked")
 	}

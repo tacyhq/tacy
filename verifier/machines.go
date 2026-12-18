@@ -261,8 +261,9 @@ var zoneRe = regexp.MustCompile(`^[a-z]+-[a-z]+[0-9]{1,2}-[a-z]$`)
 // trustMachines is the machine set a taken trust list gives a client: its machine_certs (opened under the build's
 // pinned KMS id; Google ones only when the list names the Google fallback) when it carries them, else
 // MachineDocs; minus MachinesRevoked, the list's machines_revoked and every revocation the client kept. platforms
-// are the platforms in force at this client (review2 L1): while dstack-gcp is still pending (its 24 h delay), the
-// list's Google certificates are left out, though the list (which names it) opens them.
+// are the platforms in force at this client (review2 L1): while dstack-gcp is still pending (its 24 h delay, which
+// from generation 4 applies only on a client that took a list without it: safety.TrustSeen.GCPWithdrawn), the list's
+// Google certificates are left out, though the list (which names it) opens them.
 func trustMachines(l *safety.TrustList, platforms []string, kept []string) (*safety.MachineSet, error) {
 	certs, revoked, present, err := l.TrustMachines()
 	if err != nil {

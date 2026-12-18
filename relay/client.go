@@ -128,7 +128,9 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if res.StatusCode != 200 {
-		return nil, fmt.Errorf("relay: the VM answered %d to the envelope", res.StatusCode)
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		res.Body.Close()
+		return nil, fmt.Errorf("relay: the VM answered %d to the envelope (%s)", res.StatusCode, answerExcerpt(b))
 	}
 	inner, err := ReadResponse(res.Body)
 	if err != nil {
@@ -148,4 +150,21 @@ func (s sentHook) RoundTrip(r *http.Request) (*http.Response, error) {
 		s.sent(r)
 	}
 	return s.base.RoundTrip(r)
+}
+
+// answerExcerpt is the first line of a refused envelope's answer, printable ASCII only and at most 80 characters, so
+// an error says who answered: gatewayd ("agentd unavailable") or the tunnel's edge (Cloudflare's own page). Never
+// anything sealed: the envelope's answer is only ever framed on a 200.
+func answerExcerpt(b []byte) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	out := make([]byte, 0, 80)
+	for i := 0; i < len(line) && len(out) < 80; i++ {
+		if c := line[i]; c >= ' ' && c < 0x7f {
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return "no text"
+	}
+	return string(out)
 }

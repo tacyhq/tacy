@@ -106,6 +106,13 @@ type Store interface {
 	SetTaint(id, by string) error
 	// AddSteer records a steering message.
 	AddSteer(id string, st Steer) error
+	// SetParked records that a started task waiting on a person gave its brain back (parked: park.go), or that it no
+	// longer is. A restarted runtime keeps a parked task parked (Restore). EndTask and DeleteTask drop the mark.
+	SetParked(id string, parked bool) error
+	// SetCancelled records that an open task was cancelled while a brain held it, before the brain hears the cancel
+	// (Cancel): the task ends once the brain sends done or its grace is over, and a restarted runtime ends it as
+	// cancelled instead of resuming it (Restore). EndTask and DeleteTask drop the mark; an ended task gets none.
+	SetCancelled(id string) error
 	// EndTask records how the task ended (its state becomes done, failed or cancelled). Ended tasks aren't restored.
 	EndTask(id string, o Outcome) error
 	// OpenTasks returns the tasks that haven't ended, oldest first, with their steering.
@@ -157,6 +164,9 @@ type StoredTask struct {
 	Ended    time.Time // zero while it runs
 	Outcome  string    // succeeded, failed or cancelled, once ended
 	Taint    string    // the request whose result first brought untrusted content in ("": not tainted)
+	Parked   bool      // parked (SetParked): waiting on a person without a brain
+	// Cancelled: cancelled while a brain held it (SetCancelled), not ended yet; a restarted runtime ends it.
+	Cancelled bool
 }
 
 // StoredEvent is one event of a task's stream.
@@ -196,20 +206,45 @@ type HoldGuard interface {
 	Hold(t *TaskInfo, id string, req any) string
 }
 
+// maxLost is how many brains a task may lose in one process before they made it go on (see MaxAttempts and
+// session.heard): enough for every ready brain of a pool dying at once, few enough that a brain that dies on every
+// resume (a checkpoint it can't read) doesn't start sandboxes forever.
+const maxLost = 10
+
 // ErrTaskExists: a task with that id exists (or existed and wasn't deleted).
 var ErrTaskExists = errors.New("harness: task exists")
 
-// Runtime is the runtime side of harness/v1: it serves one brain connection at a time (a new one replaces the
-// old), starts and resumes tasks on it, checks every frame and request, journals requests in the Store before
-// the Guard runs them, and answers a repeated id from the journal. Set the exported fields before Serve.
+// Runtime is the runtime side of harness/v1: it serves brain connections, starts and resumes tasks on them, checks
+// every frame and request, journals requests in the Store before the Guard runs them, and answers a repeated id
+// from the journal. Set the exported fields before Serve.
+//
+// One task per brain (the per-task sandbox design): a connection serves exactly one task for its whole life. A connected brain without
+// a task is ready; dispatch gives it the oldest task waiting for a brain, and from then on every frame it sends
+// must name that task: a frame naming any other task, whether it exists or not, closes the connection with the
+// same error (CodeProtocol), so a brain learns nothing about other tasks. When the task ends the connection is
+// closed, and a resumed task (its brain crashed, the runtime restarted) gets a new brain, never one that held
+// another task. Pool keeps brains ready. Under MaxStarted, Caps bound the tasks holding a brain by whom they're for
+// (caps.go), and a task waiting on a person gives its brain back (parked: park.go).
 type Runtime struct {
 	Guard  Guard
 	Store  Store
 	Info   Info
-	Limits Limits // zero: DefaultLimits
+	Limits Limits // zero: DefaultLimits; MaxTasks is always 1 (one task per brain)
+	// MaxStarted is how many tasks may hold a brain at once, across all brains; 0: 8.
+	MaxStarted int
+	// Caps bound the tasks holding a brain at once per account and for unattended runs (caps.go); zero: none.
+	Caps Caps
+	// OwnerOf says whom a task is for, from its start and options, as Caps count it (asked once per task in this
+	// process); nil: every task is the account "".
+	OwnerOf func(s *Start, opts jsontext.Value) Owner
+	// ParkAfter is how long a task waits on a person with its brain before it gives the brain back (park.go); 0:
+	// DefaultParkAfter; negative: never.
+	ParkAfter time.Duration
 	// MaxAttempts is how many times a task's brain may fail (crash, idle timeout, bad frame) before the task fails;
 	// 0: 3. A runtime or VM restart doesn't count: a task waiting a week for an approval mustn't fail because
-	// the VM slept three times. start.attempt still goes up by one per start.
+	// the VM slept three times. start.attempt still goes up by one per start. Nor does a brain lost before it made
+	// its task go on (session.heard: a ready brain that died as it was given the task, as when every sandbox goes at
+	// once, after replaying from the journal): those count apart, and maxLost of them in one process fail the task too.
 	MaxAttempts int
 	// OnReject, when set, is told about every frame from the brain the runtime refused (and closed for).
 	OnReject func(error)
@@ -224,13 +259,39 @@ type Runtime struct {
 	mu    sync.Mutex
 	tasks map[string]*task
 	order []*task // not ended, oldest first
-	sess  *session
-	calls map[string]*call // requests running in this process, by task\x00id
-	holds map[string]*hold // held requests waiting in this process, by task\x00id
+	// brains are the connections past their hello, oldest first: each serves one task (busy) or none yet (ready).
+	brains []*session
+	// dialing counts connections before their hello (and launches a Pool reserved them for): ready soon.
+	dialing int
+	// hellos counts brains that said hello since this process started (Hellos).
+	hellos uint64
+	// changed is closed at the next change in the brains (Changed).
+	changed chan struct{}
+	// foreign counts frames refused for naming a task their connection doesn't serve, since this process started.
+	foreign int
+	// wanting is how many waiting tasks the last dispatch left without a brain that it would have started with one
+	// (each under its caps and MaxStarted): what a Pool launches for beyond its Ready (Demand).
+	wanting int
+	// storeErrors counts marks the Store refused since this process started: a cancel, a park or an un-park (each
+	// best effort; Load, GET /load's store_errors).
+	storeErrors int
+	calls       map[string]*call // requests running in this process, by task\x00id
+	holds       map[string]*hold // held requests waiting in this process, by task\x00id
 	// decided are decisions for requests held by an earlier process that no brain has re-sent yet, by task\x00id.
 	decided map[string]decision
 	// ends are the latest tasks' end times and durations (load.go), at most endsKept: no ids.
 	ends []taskEnd
+	// starts are each account's brain starts within Caps.StartWindow, oldest first (caps.go).
+	starts map[string][]time.Time
+	// reopen dispatches again when a start rate lets a waiting task start (at reopenAt).
+	reopen   *time.Timer
+	reopenAt time.Time
+	// resumeNext is the earliest the next task Restore put back may get its brain (Caps.ResumeEvery).
+	resumeNext time.Time
+	// charged are the brains given a task that aren't over yet: a Pool's stopped (its sandbox destroyed and its runner
+	// free again), Serve's connection closed (freed). After its task let go of one (ended, parked, or lost it), the
+	// caps still charge the task's owner for it (holdingLocked; go-live review M3).
+	charged map[*session]bool
 }
 
 type task struct {
@@ -242,9 +303,10 @@ type task struct {
 	finished   chan struct{}
 	ctx        context.Context
 	stop       context.CancelFunc
-	sess       *session // connection it was last started on; nil when none
+	sess       *session // the brain that holds it now; nil when none
 	attempt    int
 	failures   int     // brain failures (the attempts cap)
+	lost       int     // brains lost in this process before they made the task go on (maxLost)
 	steers     []Steer // all steering, n = index + 1
 	sent       int     // highest steer n sent on sess
 	applied    int     // steer_applied of the latest checkpoint
@@ -264,6 +326,16 @@ type task struct {
 	// added is when this process queued the task (StartTainted); zero for one restored from the Store, whose start
 	// this process didn't see: its time isn't measured (Load).
 	added time.Time
+	// owner is whom the task is for (OwnerOf), as the caps count it.
+	owner Owner
+	// parked: waiting on a person without a brain (park.go); dispatch skips it. parkTimer runs while its brain has
+	// only requests held for a person in flight; parkGen tells a stale timer from the current one.
+	parked    bool
+	parkTimer *time.Timer
+	parkGen   int
+	// resume: Restore put it back to run and it has had no brain in this process yet; its first is spaced from the
+	// other such tasks' (Caps.ResumeEvery).
+	resume bool
 }
 
 // call is a request running in this process; a repeat of its id waits for it.
@@ -277,6 +349,7 @@ type call struct {
 type hold struct {
 	decided chan struct{}
 	d       decision
+	sub     string // what it waits for (a wait sub-state)
 }
 
 // decision is how a held request was decided.
@@ -286,9 +359,16 @@ type decision struct {
 }
 
 type session struct {
-	conn       net.Conn
-	peerMax    int
-	maxTasks   int
+	conn    net.Conn
+	peerMax int
+	// task is the one task this connection serves, from its start frame to the connection's end (guarded by
+	// Runtime.mu); nil while the brain is ready. It is never replaced: the connection closes when the task ends.
+	task *task
+	// heard: the brain made its task go on (guarded by Runtime.mu): it asked for something the runtime runs for it (a
+	// request neither the journal nor a call running in this process answers), stored a checkpoint, or broke the
+	// protocol. Losing it then is a brain failure. Replaying what the journal answers, or a status, isn't: a ready
+	// brain given a task as it dies (runsc ends a runner's sandboxes one by one) replays the task's last step first.
+	heard      bool
 	out        chan outItem
 	closed     chan struct{}
 	closeOnce  sync.Once
@@ -327,21 +407,107 @@ func (r *Runtime) init() {
 		r.calls = map[string]*call{}
 		r.holds = map[string]*hold{}
 		r.decided = map[string]decision{}
+		r.changed = make(chan struct{})
 	})
 }
 
 func (r *Runtime) limits() Limits {
 	l, d := r.Limits, DefaultLimits
-	for _, f := range []struct{ v, d *int }{{&l.MaxFrame, &d.MaxFrame}, {&l.MaxTasks, &d.MaxTasks},
+	for _, f := range []struct{ v, d *int }{{&l.MaxFrame, &d.MaxFrame},
 		{&l.MaxInflight, &d.MaxInflight}, {&l.IdleTimeoutMs, &d.IdleTimeoutMs}, {&l.CancelGraceMs, &d.CancelGraceMs},
 		{&l.MaxCheckpoint, &d.MaxCheckpoint}} {
 		if *f.v <= 0 {
 			*f.v = *f.d
 		}
 	}
+	l.MaxTasks = 1 // one task per brain, for the brain's whole life
 	l.MaxFrame = min(max(l.MaxFrame, MinFrame), MaxFrame)
 	l.MaxCheckpoint = min(max(l.MaxCheckpoint, 1), MaxCheckpoint)
 	return l
+}
+
+// maxStarted is MaxStarted, or its default.
+func (r *Runtime) maxStarted() int {
+	if r.MaxStarted > 0 {
+		return r.MaxStarted
+	}
+	return 8
+}
+
+// noteLocked tells Changed's waiters that the brains changed (r.mu held).
+func (r *Runtime) noteLocked() {
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+// Changed returns a channel that is closed at the next change in the brains: one connecting, saying hello, taking
+// its task or going away. Read it before Brains, so no change between the two is missed.
+func (r *Runtime) Changed() <-chan struct{} {
+	r.init()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.changed
+}
+
+// Brains counts the brains: ready (connecting, or connected without a task yet) and busy (serving their task).
+func (r *Runtime) Brains() (ready, busy int) {
+	r.init()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.brainsLocked()
+}
+
+func (r *Runtime) brainsLocked() (ready, busy int) {
+	ready = r.dialing
+	for _, s := range r.brains {
+		if s.task == nil {
+			ready++
+		} else {
+			busy++
+		}
+	}
+	return ready, busy
+}
+
+// Demand is what a Pool launches for: the ready brains (as Brains counts them) and the waiting tasks the last
+// dispatch would have started had it had a brain for each, under their caps and MaxStarted (the per-task sandbox design §7: a burst
+// starts in one round of sandbox starts, not in rounds of Ready). Changed is closed when wanting changes.
+func (r *Runtime) Demand() (ready, wanting int) {
+	r.init()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ready, _ = r.brainsLocked()
+	return ready, r.wanting
+}
+
+// storeErrLocked counts a mark the Store refused (best effort where it's made).
+func (r *Runtime) storeErrLocked(err error) {
+	if err != nil {
+		r.storeErrors++
+	}
+}
+
+// Hellos is how many brains said hello since this process started, and how many are connected without a task now:
+// whether brains are being served (a caller waiting for the pool compares n with an earlier value).
+func (r *Runtime) Hellos() (n uint64, idle int) {
+	r.init()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.brains {
+		if s.task == nil {
+			idle++
+		}
+	}
+	return r.hellos, idle
+}
+
+// ForeignFrames is how many frames this process refused (closing their connection) for naming a task their
+// connection doesn't serve. A count only: which tasks they named is never kept or logged.
+func (r *Runtime) ForeignFrames() int {
+	r.init()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.foreign
 }
 
 func (r *Runtime) observe(in bool, e *Envelope) {
@@ -456,6 +622,9 @@ func (r *Runtime) addLocked(id string, s Start, opts jsontext.Value, attempt, fa
 		}
 	}
 	t.info = TaskInfo{ID: id, Start: &t.start, Options: opts, Journal: func() ([]Record, error) { return r.Store.Journal(id) }}
+	if r.OwnerOf != nil {
+		t.owner = r.OwnerOf(&t.start, opts)
+	}
 	t.ctx, t.stop = context.WithCancel(context.Background())
 	r.tasks[id] = t
 	r.order = append(r.order, t)
@@ -467,8 +636,12 @@ func (r *Runtime) addLocked(id string, s Start, opts jsontext.Value, attempt, fa
 
 // Restore queues again the tasks a previous runtime process left open in the Store (call it once, before Serve):
 // with their options and steering, resumed from their latest checkpoint, attempts counted on. A request the old
-// process held stays held (the task waits again; the brain re-sends it and gets its decision). A task past its
-// deadline is cancelled at once. It returns the ids restored, oldest first.
+// process held stays held (the task waits again; the brain re-sends it and gets its decision). A parked task stays
+// parked, with no brain, until a decision, a steer or a cancel (park.go); a parked mark on a task with no request
+// held for a person (one a release without parking resumed meanwhile) is dropped. A task past its deadline is
+// cancelled at once. A task cancelled while its brain had the grace to send done (the cancel's mark, SetCancelled)
+// ends as cancelled here, with no brain, and isn't restored: an earlier process's part of its run was recorded as
+// interrupted at boot, as for any restart. It returns the ids restored, oldest first.
 func (r *Runtime) Restore() ([]string, error) {
 	r.init()
 	open, err := r.Store.OpenTasks()
@@ -482,6 +655,12 @@ func (r *Runtime) Restore() ([]string, error) {
 		var s Start
 		if r.tasks[st.ID] != nil || json.Unmarshal(st.Start, &s) != nil || s.validate() != nil {
 			r.Store.EndTask(st.ID, Outcome{State: OutcomeFailed, Done: &Done{Outcome: OutcomeFailed, Error: "task unreadable"}})
+			r.Store.Scrub(st.ID, r.keptOptions(st.Options))
+			continue
+		}
+		if st.Cancelled {
+			// Best effort, like every end: a task the store still has open is ended at the next restore.
+			r.Store.EndTask(st.ID, Outcome{State: OutcomeCancelled})
 			r.Store.Scrub(st.ID, r.keptOptions(st.Options))
 			continue
 		}
@@ -508,8 +687,17 @@ func (r *Runtime) Restore() ([]string, error) {
 				}
 			}
 		}
+		parked := st.Parked && st.Attempt > 0 && len(held) > 0
+		for _, sub := range held {
+			parked = parked && personWait(sub)
+		}
+		if st.Parked && !parked {
+			r.storeErrLocked(r.Store.SetParked(st.ID, false)) // best effort: the next restore checks again
+		}
 		r.addLocked(st.ID, s, st.Options, st.Attempt, st.Failures, st.Steers, held)
 		r.tasks[st.ID].taint = taint
+		r.tasks[st.ID].parked = parked
+		r.tasks[st.ID].resume = !parked // a parked one resumes on its decision, at people's pace
 		ids = append(ids, st.ID)
 	}
 	r.dispatchLocked()
@@ -551,12 +739,12 @@ func (r *Runtime) Forget(id string) error {
 	return r.Store.DeleteTask(id)
 }
 
-// Connected reports whether a brain is connected.
+// Connected reports whether any brain is connected (ready or serving its task).
 func (r *Runtime) Connected() bool {
 	r.init()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.sess != nil
+	return len(r.brains) > 0
 }
 
 // TaskStatus is a task's state for people (GET a task).
@@ -570,6 +758,7 @@ type TaskStatus struct {
 	Held     []Held   // requests held now
 	Options  jsontext.Value
 	Taint    string // the request whose result first brought untrusted content in ("": not tainted)
+	Parked   bool   // waiting on a person without a brain (park.go); its State stays waiting
 }
 
 // Held is a request waiting for a decision.
@@ -588,7 +777,7 @@ func (r *Runtime) Status(id string) (TaskStatus, error) {
 	var st TaskStatus
 	if t != nil {
 		st = TaskStatus{ID: id, State: t.lc.State, Sub: t.lc.Sub, Attempt: t.attempt, Failures: t.failures, Options: t.info.Options,
-			Taint: t.taint}
+			Taint: t.taint, Parked: t.parked}
 		if Terminal(t.lc.State) {
 			o := t.outcome
 			st.Outcome = &o
@@ -604,7 +793,7 @@ func (r *Runtime) Status(id string) (TaskStatus, error) {
 			return TaskStatus{}, Errf(CodeUnknownTask, "")
 		}
 		st = TaskStatus{ID: id, State: s.State, Sub: s.Sub, Attempt: s.Attempt, Failures: s.Failures, Options: s.Options,
-			Taint: s.Taint}
+			Taint: s.Taint, Parked: s.Parked && s.Ended.IsZero()}
 		if !s.Ended.IsZero() {
 			st.State, st.Sub, st.Outcome = EndState(s.Outcome), "", &Outcome{State: s.Outcome}
 		}
@@ -620,7 +809,8 @@ func (r *Runtime) Status(id string) (TaskStatus, error) {
 	return st, nil
 }
 
-// Steer adds a steering message to a queued or running task and returns its n.
+// Steer adds a steering message to a queued or running task and returns its n. A parked task is un-parked, so a new
+// brain resumes it and gets the message (park.go).
 func (r *Runtime) Steer(id, text string) (int, error) {
 	r.init()
 	r.mu.Lock()
@@ -648,11 +838,14 @@ func (r *Runtime) Steer(id, text string) (int, error) {
 		r.sendLocked(t.sess, TypeSteer, t.id, &st)
 		t.sent = st.N
 	}
+	r.unparkLocked(t)
 	return st.N, nil
 }
 
 // Cancel cancels a task: requests in flight (held ones included) end with "cancelled", the brain gets cancel and
-// has the grace period to send done; after that, or at once when no brain has the task, it ends as cancelled.
+// has the grace period to send done; after that, or at once when no brain has the task (a parked one included), it
+// ends as cancelled. While a brain has the grace the cancel is stored first (SetCancelled), so a restart within it
+// ends the task instead of resuming it (Restore); a mark that can't be stored still cancels in this process.
 func (r *Runtime) Cancel(id, reason string) error {
 	r.init()
 	r.mu.Lock()
@@ -673,6 +866,8 @@ func (r *Runtime) Cancel(id, reason string) error {
 		r.dispatchLocked()
 		return nil
 	}
+	r.notePark(t)                              // a cancelled task isn't parked: its brain sends done within the grace
+	r.storeErrLocked(r.Store.SetCancelled(id)) // before the brain hears it; best effort (see above), counted
 	r.sendLocked(t.sess, TypeCancel, t.id, &Cancel{Reason: reason})
 	time.AfterFunc(time.Duration(r.limits().CancelGraceMs)*time.Millisecond, func() {
 		r.mu.Lock()
@@ -687,7 +882,9 @@ func (r *Runtime) Cancel(id, reason string) error {
 
 // Release decides a held request: allow runs it through the guard; deny answers it without running it (an action:
 // status denied with reason, which the model sees; a model call or exec: not_allowed). A request an earlier
-// process held is decided when the brain re-sends it. unknown_task when no such request is held.
+// process held is decided when the brain re-sends it. unknown_task when no such request is held. A parked task is
+// un-parked (park.go): a request held in this process runs (or is denied) at once, with no brain, and the next
+// brain's re-send is answered from the journal.
 func (r *Runtime) Release(task, id string, allow bool, reason string) error {
 	r.init()
 	key := task + "\x00" + id
@@ -700,8 +897,19 @@ func (r *Runtime) Release(task, id string, allow bool, reason string) error {
 			return Errf(CodeInvalid, "already decided")
 		default:
 		}
+		// A cancelled task's hold may still be here until its request notices: its decision is refused, as once the
+		// task ended (a parked task ends at once on a cancel).
+		if t := r.tasks[task]; t != nil && (Terminal(t.lc.State) || t.cancelled != "") {
+			return Errf(CodeCancelled, "")
+		}
+		if t := r.tasks[task]; t != nil {
+			r.unparkLocked(t)
+		}
 		h.d = d
 		close(h.decided)
+		if t := r.tasks[task]; t != nil {
+			r.notePark(t)
+		}
 		return nil
 	}
 	t := r.tasks[task]
@@ -713,6 +921,7 @@ func (r *Runtime) Release(task, id string, allow bool, reason string) error {
 	case !t.restored[id]:
 		return Errf(CodeUnknownTask, "no request %s is held", id)
 	}
+	r.unparkLocked(t)
 	r.decided[key] = d
 	return nil
 }
@@ -736,12 +945,18 @@ func (r *Runtime) Wait(ctx context.Context, id string) (Outcome, error) {
 	}
 }
 
+// endLocked ends a task, and with it the connection of the brain that held it: that brain never gets another task
+// (frames already queued for it, such as the result of its done, are still written before the close).
 func (r *Runtime) endLocked(t *task, o Outcome) {
 	if Terminal(t.lc.State) {
 		return
 	}
+	if t.sess != nil {
+		t.sess.close()
+	}
+	r.stopParkLocked(t)
 	t.lc = Lifecycle{State: EndState(o.State)}
-	t.outcome, t.sess = o, nil
+	t.outcome, t.sess, t.parked = o, nil, false // EndTask drops the parked mark
 	r.noteEndLocked(t)
 	r.Store.EndTask(t.id, o) // best effort: a task the store still has open is restored and resumed once more
 	// What only the run needed goes now (best effort too: guard.Host.ScrubEnded repeats it at a start).
@@ -756,49 +971,109 @@ func (r *Runtime) endLocked(t *task, o Outcome) {
 	}
 }
 
-// dispatchLocked starts queued tasks and resumes started ones whose brain went away, as far as the connected brain
-// has room. A task whose brain failed MaxAttempts times fails.
+// dispatchLocked gives ready brains the tasks waiting for one, oldest first: queued tasks, and started ones whose
+// brain went away (never a parked one). Each gets a brain of its own, never one that held another task, while fewer
+// than MaxStarted tasks hold a brain. A task over one of its Caps waits and the next one is tried, so one account's
+// tasks never hold back another's. A task whose brain failed MaxAttempts times fails. The tasks it would have started
+// had there been more ready brains are counted in wanting (Demand), for the Pool.
 func (r *Runtime) dispatchLocked() {
-	s := r.sess
-	if s == nil {
-		return
-	}
-	running := 0
-	for _, t := range r.order {
-		if t.lc.Started() && t.sess == s {
-			running++
+	var ready []*session
+	for _, s := range r.brains {
+		select {
+		case <-s.closed: // going away: not given a task
+		default:
+			if s.task == nil {
+				ready = append(ready, s)
+			}
 		}
 	}
+	h := r.holdingLocked()
 	maxAttempts := r.MaxAttempts
 	if maxAttempts <= 0 {
 		maxAttempts = 3
 	}
+	now := time.Now()
+	var reopen time.Time // the earliest a start rate lets a waiting task start
+	bound := false
+	wanting := 0
+	var pending map[string]int // the account starts the wanting tasks would make
+	// One task Restore put back per Caps.ResumeEvery: the rest wait their turn (not counted as wanting).
+	resumeHeld := now.Before(r.resumeNext)
 	for _, t := range slices.Clone(r.order) {
-		if running >= s.maxTasks {
-			return
+		if h.total >= r.maxStarted() {
+			break
 		}
 		switch {
 		case t.lc.State == StateQueued:
-			r.moveLocked(t, LifecycleEvent{Kind: EvDispatch})
-		case t.lc.Started() && t.sess == nil:
-			if t.failures >= maxAttempts {
-				r.endLocked(t, Outcome{State: OutcomeFailed, Done: &Done{Outcome: OutcomeFailed, Error: "the brain stopped too often"}})
+		case t.lc.Started() && t.sess == nil && !t.parked:
+			if t.failures >= maxAttempts || t.lost >= maxLost {
+				if len(ready) > 0 { // ended when a brain could take it, as always; never wanted
+					r.endLocked(t, Outcome{State: OutcomeFailed, Done: &Done{Outcome: OutcomeFailed, Error: "the brain stopped too often"}})
+				}
 				continue
 			}
 		default:
+			continue // it has a brain, it's parked, or it waits for a key holder
+		}
+		if ok, at := r.underCapsLocked(t, h, now, pending); !ok {
+			if !at.IsZero() && (reopen.IsZero() || at.Before(reopen)) {
+				reopen = at
+			}
 			continue
+		}
+		if t.resume && r.Caps.ResumeEvery > 0 {
+			if resumeHeld {
+				if r.resumeNext.After(now) && (reopen.IsZero() || r.resumeNext.Before(reopen)) {
+					reopen = r.resumeNext
+				}
+				continue
+			}
+			resumeHeld = true // this one takes the turn, with a brain now or the next one launched
+		}
+		if len(ready) == 0 { // it would start now with a brain: one for the Pool to launch
+			wanting++
+			h.add(t)
+			if !t.owner.Unattended {
+				if pending == nil {
+					pending = map[string]int{}
+				}
+				pending[t.owner.Account]++
+			}
+			continue
+		}
+		if t.lc.State == StateQueued {
+			r.moveLocked(t, LifecycleEvent{Kind: EvDispatch})
 		}
 		t.attempt++
 		r.Store.SetAttempt(t.id, t.attempt, t.failures) // best effort, like EndTask
-		if !r.sendStartLocked(s, t) {
-			continue
+		if !r.sendStartLocked(ready[0], t) {
+			if t.resume {
+				resumeHeld = now.Before(r.resumeNext) // it took no brain: the turn passes on
+			}
+			continue // the task ended (its checkpoint unreadable); the brain stays ready
 		}
-		running++
+		ready = ready[1:]
+		h.add(t)
+		r.noteStartLocked(t, now)
+		if t.resume {
+			t.resume = false
+			r.resumeNext = now.Add(r.Caps.ResumeEvery)
+		}
+		bound = true
+	}
+	if !reopen.IsZero() {
+		r.reopenLocked(reopen)
+	}
+	if wanting != r.wanting {
+		r.wanting, bound = wanting, true
+	}
+	if bound {
+		r.noteLocked()
 	}
 }
 
-// sendStartLocked sends start (with the latest checkpoint), then steering after the checkpoint, then cancel if the
-// task was cancelled meanwhile.
+// sendStartLocked binds t to the ready brain s for the rest of s's life and sends start (with the latest
+// checkpoint), then steering after the checkpoint, then cancel if the task was cancelled meanwhile.
 func (r *Runtime) sendStartLocked(s *session, t *task) bool {
 	cp, err := r.Store.Checkpoint(t.id)
 	if err != nil {
@@ -811,7 +1086,13 @@ func (r *Runtime) sendStartLocked(s *session, t *task) bool {
 	if cp != nil {
 		t.cpSeq, t.applied = cp.Seq, cp.SteerApplied
 	}
-	t.sess = s
+	t.sess, s.task = s, t
+	if r.charged == nil {
+		r.charged = map[*session]bool{}
+	}
+	r.charged[s] = true // until its brain is over (freed): the caps charge t's owner for it till then
+
+	r.notePark(t) // a new brain: nothing in flight yet
 	r.sendLocked(s, TypeStart, t.id, &st)
 	for _, m := range t.steers[min(t.applied, len(t.steers)):] {
 		r.sendLocked(s, TypeSteer, t.id, &m)
@@ -835,12 +1116,64 @@ func (r *Runtime) sendLocked(s *session, typ, task string, body any) {
 // ---- the connection -----------------------------------------------------------------------------------------
 
 // Serve runs one brain connection until it closes, ctx ends, the brain breaks the protocol (the runtime sends
-// error and closes) or a newer connection replaces it. Tasks outlive the connection: requests in flight finish
-// and are journaled, and the next connection resumes the tasks from their checkpoints.
+// error and closes) or the one task it serves ends. Tasks outlive the connection: requests in flight finish and
+// are journaled, and another brain resumes the task from its checkpoint.
 func (r *Runtime) Serve(ctx context.Context, conn net.Conn) error {
+	r.reserve()
+	got, err := r.serve(ctx, conn)
+	r.freed(got.sess) // no sandbox behind it that this runtime stops: over with its connection
+	return err
+}
+
+// freed ends the caps' charge for brain s (nil: none), now over: its sandbox destroyed and its runner free again
+// (Pool), or its connection closed (Serve). Tasks its owner had waiting may start.
+func (r *Runtime) freed(s *session) {
+	if s == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.charged[s] {
+		delete(r.charged, s)
+		r.noteLocked()
+		r.dispatchLocked()
+	}
+}
+
+// reserve counts a brain that is about to connect as ready (Brains), before its hello: a connection being served,
+// or a launch a Pool started. serve or unreserve takes it back.
+func (r *Runtime) reserve() {
 	r.init()
+	r.mu.Lock()
+	r.dialing++
+	r.noteLocked()
+	r.mu.Unlock()
+}
+
+// unreserve takes back a reservation whose connection never came (a launch that failed).
+func (r *Runtime) unreserve() {
+	r.mu.Lock()
+	r.dialing--
+	r.noteLocked()
+	r.mu.Unlock()
+}
+
+// served is how far a connection got: its hello taken, a task given to it; sess is its brain once it said hello.
+type served struct {
+	hello, task bool
+	sess        *session
+}
+
+// serve is Serve for a connection reserve counted.
+func (r *Runtime) serve(ctx context.Context, conn net.Conn) (served, error) {
 	lim := r.limits()
 	defer conn.Close()
+	reserved := true
+	defer func() {
+		if reserved {
+			r.unreserve()
+		}
+	}()
 	direct := func(pe *Error) error {
 		conn.SetWriteDeadline(time.Now().Add(time.Second))
 		if b, err := Encode(&Envelope{Type: TypeError, Error: pe}, nil); err == nil {
@@ -848,30 +1181,32 @@ func (r *Runtime) Serve(ctx context.Context, conn net.Conn) error {
 		}
 		return pe
 	}
+	var got served
 	conn.SetReadDeadline(time.Now().Add(HandshakeTimeout))
 	frame, err := ReadFrame(conn, lim.MaxFrame)
 	if err != nil {
 		var pe *Error
 		if errors.As(err, &pe) {
-			return direct(r.reject(pe))
+			return got, direct(r.reject(pe))
 		}
-		return err
+		return got, err
 	}
 	e, body, err := Decode(frame, FromBrain)
 	if err == nil && e.Type != TypeHello {
 		err = Errf(CodeProtocol, "the first frame must be hello")
 	}
 	if err != nil {
-		return direct(r.reject(err))
+		return got, direct(r.reject(err))
 	}
 	r.observe(true, e)
 	h := body.(*Hello)
 	if !slices.Contains(h.Protocols, Version) {
-		return direct(Errf(CodeUnsupportedVersion, "this runtime speaks %s", Version))
+		return got, direct(Errf(CodeUnsupportedVersion, "this runtime speaks %s", Version))
 	}
-	lim.MaxTasks = min(lim.MaxTasks, h.MaxTasks)
-	s := &session{conn: conn, peerMax: h.MaxFrame, maxTasks: lim.MaxTasks, out: make(chan outItem, 1024),
+	got.hello = true
+	s := &session{conn: conn, peerMax: h.MaxFrame, out: make(chan outItem, 1024),
 		closed: make(chan struct{}), writerDone: make(chan struct{}), inflight: map[string]bool{}, perTask: map[string]int{}}
+	got.sess = s
 	go r.writer(s)
 	stop := context.AfterFunc(ctx, s.close)
 	defer stop()
@@ -883,37 +1218,46 @@ func (r *Runtime) Serve(ctx context.Context, conn net.Conn) error {
 	s.send(outItem{e: &Envelope{Type: TypeWelcome, Body: w}})
 
 	r.mu.Lock()
-	if old := r.sess; old != nil {
-		old.close()
-		r.detachLocked(old)
-	}
-	r.sess = s
+	r.dialing--
+	reserved = false
+	r.brains = append(r.brains, s)
+	r.hellos++
+	r.noteLocked()
 	r.dispatchLocked()
 	r.mu.Unlock()
 
 	err = r.readLoop(s, lim)
 	r.mu.Lock()
+	if err != nil {
+		s.heard = true // it broke the protocol, gave up or hung: a brain failure, whatever it sent before
+	}
+	got.task = s.task != nil
 	r.detachLocked(s)
+	r.dispatchLocked() // its task, if it didn't end, goes to another brain
 	r.mu.Unlock()
 	s.close()
 	<-s.writerDone
-	return err
+	return got, err
 }
 
-// detachLocked leaves s's tasks running without a brain; the next connection resumes them. Losing a brain (its
-// connection closed, it went silent, it broke the protocol, or a new brain replaced it) is a brain failure for each
-// task it had: the attempts cap counts those only. A runtime restart never gets here.
+// detachLocked removes a brain whose connection is over. Its task, if it hadn't ended, stays started without a
+// brain, and another brain resumes it. Losing a brain (its connection closed, it went silent, it broke the
+// protocol) after it made its task go on (session.heard) is a brain failure: the attempts cap counts those only
+// (docs/27 section 8). One lost before that (it only replayed what the journal answers) counts toward maxLost instead. A runtime restart never gets here, nor a park (the parked
+// task let go of its brain before its connection closed).
 func (r *Runtime) detachLocked(s *session) {
-	for _, t := range r.order {
-		if t.sess == s {
-			t.sess = nil
+	if t := s.task; t != nil && t.sess == s {
+		t.sess = nil
+		r.stopParkLocked(t)
+		if s.heard {
 			t.failures++
 			r.Store.SetAttempt(t.id, t.attempt, t.failures) // best effort
+		} else {
+			t.lost++
 		}
 	}
-	if r.sess == s {
-		r.sess = nil
-	}
+	r.brains = slices.DeleteFunc(r.brains, func(x *session) bool { return x == s })
+	r.noteLocked()
 }
 
 func (r *Runtime) readLoop(s *session, lim Limits) error {
@@ -953,19 +1297,13 @@ func (r *Runtime) readLoop(s *session, lim Limits) error {
 	}
 }
 
-// hung: tasks running on s and nothing waiting for a result (an approval wait is a request in flight).
+// hung: s's task running and nothing waiting for a result (an approval wait is a request in flight). A ready
+// brain, still without a task, may stay silent.
 func (r *Runtime) hung(s *session) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(s.inflight) > 0 {
-		return false
-	}
-	for _, t := range r.order {
-		if t.sess == s && t.lc.Started() {
-			return true
-		}
-	}
-	return false
+	t := s.task
+	return len(s.inflight) == 0 && t != nil && t.sess == s && t.lc.Started()
 }
 
 func (r *Runtime) writer(s *session) {
@@ -1016,7 +1354,8 @@ func (r *Runtime) writer(s *session) {
 	}
 }
 
-// taskFor finds the task a request names, which must be running on this connection.
+// taskFor finds the task a request names, which must be running on this connection (handle has checked that it
+// is the connection's own task).
 func (r *Runtime) taskFor(s *session, id string, allowCancelled bool) (*task, *Error) {
 	t := r.tasks[id]
 	switch {
@@ -1032,8 +1371,24 @@ func (r *Runtime) taskFor(s *session, id string, allowCancelled bool) (*task, *E
 	return t, nil
 }
 
-// handle acts on one valid frame. A returned error is fatal (protocol); request errors go back as results.
+// foreignText is the answer to a frame naming a task its connection doesn't serve (CodeProtocol): the same whether
+// that task exists or not, and without its id.
+const foreignText = "a frame for a task this connection doesn't serve"
+
+// handle acts on one valid frame. A returned error is fatal (protocol); request errors go back as results. Every
+// frame after hello must name the connection's own task, once it has one: anything else closes the connection.
 func (r *Runtime) handle(s *session, e *Envelope, body any) error {
+	if _, hello := body.(*Hello); !hello {
+		r.mu.Lock()
+		own := s.task != nil && e.Task == s.task.id
+		if !own {
+			r.foreign++
+		}
+		r.mu.Unlock()
+		if !own {
+			return Errf(CodeProtocol, foreignText)
+		}
+	}
 	switch b := body.(type) {
 	case *Hello:
 		return Errf(CodeProtocol, "hello twice")
@@ -1068,6 +1423,7 @@ func (r *Runtime) checkpoint(s *session, e *Envelope, cp *Checkpoint) {
 			pe = Errf(CodeInternal, "checkpoint not stored")
 		} else {
 			t.cpSeq, t.applied = cp.Seq, cp.SteerApplied
+			s.heard = true // the task went on in this brain
 		}
 	}
 	r.mu.Unlock()
@@ -1076,21 +1432,19 @@ func (r *Runtime) checkpoint(s *session, e *Envelope, cp *Checkpoint) {
 
 func (r *Runtime) done(s *session, e *Envelope, d *Done) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	t, pe := r.taskFor(s, e.Task, true)
-	if pe == nil {
-		o := Outcome{State: d.Outcome, Done: d}
-		if t.cancelled != "" {
-			o.State = OutcomeCancelled
-		}
-		r.endLocked(t, o)
-	}
-	r.mu.Unlock()
+	// The answer is queued before the task's end closes the connection: the writer sends it, then closes.
 	s.reply(e, jsontext.Value(`{}`), pe)
-	if pe == nil {
-		r.mu.Lock()
-		r.dispatchLocked()
-		r.mu.Unlock()
+	if pe != nil {
+		return
 	}
+	o := Outcome{State: d.Outcome, Done: d}
+	if t.cancelled != "" {
+		o.State = OutcomeCancelled
+	}
+	r.endLocked(t, o)
+	r.dispatchLocked()
 }
 
 // allowed is the runtime's check against the task's start (models, tools, hands) and, for an action, against the
@@ -1157,6 +1511,7 @@ func (r *Runtime) request(s *session, e *Envelope, body any) {
 	}
 	s.inflight[key] = true
 	s.perTask[e.Task]++
+	r.notePark(t)
 	r.mu.Unlock()
 	go func() {
 		body, pe := r.run(s, t, e, body, key)
@@ -1171,6 +1526,7 @@ func (r *Runtime) request(s *session, e *Envelope, body any) {
 		if calls != nil {
 			t.requested, t.claimed = calls, claimed // before the brain sees the result, so its actions find them
 		}
+		r.notePark(t)
 		r.mu.Unlock()
 		if body != nil || pe != nil {
 			s.reply(e, body, pe) // dropped if the brain is gone: the outcome is journaled for its successor
@@ -1247,6 +1603,9 @@ func (r *Runtime) run(s *session, t *task, e *Envelope, body any, key string) (j
 		rerun = same && (heldBefore != "" || r.replaySafe(t, body))
 	}
 	if err == nil && (fresh || rerun) {
+		// It runs for this brain: the task goes on in it (heard). A request still on its way here when the
+		// connection ended is counted as lost instead (maxLost bounds those).
+		s.heard = true
 		c = &call{done: make(chan struct{})}
 		r.calls[key] = c
 		if e.Type == TypeModelCall {
@@ -1327,7 +1686,7 @@ func (r *Runtime) held(t *task, id, key, sub string, fresh bool) (decision, *Err
 			return decision{}, Errf(CodeInternal, "journal unavailable")
 		}
 	}
-	h := &hold{decided: make(chan struct{})}
+	h := &hold{decided: make(chan struct{}), sub: sub}
 	r.mu.Lock()
 	if Terminal(t.lc.State) || t.cancelled != "" {
 		r.mu.Unlock()
@@ -1343,16 +1702,21 @@ func (r *Runtime) held(t *task, id, key, sub string, fresh bool) (decision, *Err
 		close(h.decided)
 	}
 	r.holds[key] = h
+	r.notePark(t) // waiting on a person: parked after ParkAfter if nothing else is in flight
 	r.mu.Unlock()
 	var pe *Error
 	select {
 	case <-h.decided:
 	case <-t.ctx.Done():
+	}
+	if t.ctx.Err() != nil { // cancelled (or ended), whatever was decided: it never runs
 		pe = Errf(CodeCancelled, "")
 	}
 	r.mu.Lock()
 	delete(r.holds, key)
 	r.moveLocked(t, LifecycleEvent{Kind: EvRelease})
+	r.unparkLocked(t) // decided (Release un-parked it already) or cancelled: no longer waiting on this person
+	r.notePark(t)
 	r.mu.Unlock()
 	return h.d, pe
 }

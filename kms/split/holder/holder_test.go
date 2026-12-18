@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -485,6 +486,8 @@ func TestReleaseWithoutUnlockdRefused(t *testing.T) {
 		t.Fatal("the rig's compose has no unlockd before volumes:")
 	}
 	noUnlockd := r.vmCompose[:i] + r.vmCompose[j:]
+	// Nor the per-task runners (the per-task sandbox design), which a verifier takes only in a release with unlockd: a release before v1.
+	noUnlockd = regexp.MustCompile(`(?m)^  runner-[0-9]{2}:\n(    .*\n)*`).ReplaceAllString(noUnlockd, "")
 	q, info, ach := r.variant(func(m map[string]any) { m["docker_compose_file"] = noUnlockd })
 	r.pol.Releases = append(r.pol.Releases, kms.ReleasePin{App: vmApp, Version: "v0.19.4", ComposeSHA256: sum([]byte(noUnlockd)), AppComposeSHA256: ach})
 	_, rep, err := r.unlock(r.transports(nil), &evidence{quote: q, info: info})

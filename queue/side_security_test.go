@@ -126,9 +126,11 @@ func TestSideRemovedDefinitionKeepsNoInstructions(t *testing.T) {
 }
 
 // Each personal space's seal key pin (runauth.PinStore): the first wins, it survives a restart, a reseal moves it only
-// from the pinned key, and a side file from before pins (holders recorded by schedule installs) is seeded with each
-// space's earliest holder's key. The schema version stays 2 (a rollback to v0.15.0 still opens the file).
+// from the pinned key, a reseal of a space without a pin pins nothing (the per-task sandbox design §4), and a side file from before pins
+// (holders recorded by schedule installs) is seeded with each space's earliest holder's key. The schema version stays
+// 2 (a rollback to v0.15.0 still opens the file).
 func TestSideSealPins(t *testing.T) {
+	const tag = "0123456789abcdef"
 	path := filepath.Join(t.TempDir(), "side.db")
 	// A person's space from v0.12.0-v0.15.0: the holder's install first, then a later one with another key.
 	oldSide(t, path,
@@ -136,13 +138,13 @@ func TestSideSealPins(t *testing.T) {
 		`INSERT INTO holders (space, identity, key, seal, at) VALUES ('s_mine', 'i_them', 'ed25519:b', 'x25519:theirs', 2000)`)
 	s := openSide(t, path)
 	now := time.Now()
-	if p, err := s.PinSeal("s_mine", "x25519:theirs", now); err != nil || p != "x25519:mine" {
-		t.Fatalf("seeded pin: %q %v", p, err)
+	if p, err := s.PinSeal("s_mine", "x25519:theirs", "", now); err != nil || p != "x25519:mine" {
+		t.Fatalf("seeded pin (no tag needed): %q %v", p, err)
 	}
-	if p, _ := s.PinSeal("s_new", "x25519:first", now); p != "x25519:first" {
+	if p, _ := s.PinSeal("s_new", "x25519:first", tag, now); p != "x25519:first" {
 		t.Fatalf("first use: %q", p)
 	}
-	if p, _ := s.PinSeal("s_new", "x25519:second", now); p != "x25519:first" {
+	if p, _ := s.PinSeal("s_new", "x25519:second", tag, now); p != "x25519:first" {
 		t.Fatalf("second key: %q", p)
 	}
 	if err := s.RepinSeal("s_new", "x25519:second", "x25519:third", now); !errors.Is(err, runauth.ErrSealPinned) {
@@ -151,13 +153,13 @@ func TestSideSealPins(t *testing.T) {
 	if err := s.RepinSeal("s_new", "x25519:first", "x25519:next", now); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RepinSeal("s_none", "x25519:a", "x25519:b", now); err != nil { // no pin yet: the new key
+	if err := s.RepinSeal("s_none", "x25519:a", "x25519:b", now); err != nil { // no pin yet: nothing pinned
 		t.Fatal(err)
 	}
 	s.Close()
 	s = openSide(t, path)
-	for space, want := range map[string]string{"s_mine": "x25519:mine", "s_new": "x25519:next", "s_none": "x25519:b"} {
-		if p, _ := s.PinSeal(space, "x25519:other", now); p != want {
+	for space, want := range map[string]string{"s_mine": "x25519:mine", "s_new": "x25519:next", "s_none": "x25519:other"} {
+		if p, _ := s.PinSeal(space, "x25519:other", tag, now); p != want {
 			t.Fatalf("%s after a restart: %q, want %q", space, p, want)
 		}
 	}

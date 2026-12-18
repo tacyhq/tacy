@@ -277,7 +277,7 @@ func TestScheduleMemoryOfRemovedScheduleGoesAtStart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		dir := &trigger.HolderDirectory{Firm: "f_chat", Store: side}
+		dir := &trigger.HolderDirectory{Firm: "f_chat", Store: side, Check: runauth.CheckHolderKey}
 		e.s.dir, e.s.holders, e.s.results, e.s.memory, e.store = dir, side, side, side, nil
 		e.s.tasks().Memory = e.s.scheduleMemory
 		e.s.triggers = trigger.New(trigger.Config{Firm: "f_chat", Dir: dir, Store: side, IDKey: []byte("agentd id key"), Trusted: e.s.safety.OperatorTime})

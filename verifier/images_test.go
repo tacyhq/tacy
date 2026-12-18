@@ -48,6 +48,8 @@ func TestComposeImages(t *testing.T) {
 		"pid service":        "services:\n  vaultd:\n    image: ghcr.io/a/b" + d + "\n    pid: \"service:agentd\"\n",
 		"e2e diag":           "services:\n  agentd:\n    image: ghcr.io/a/b" + d + "\n  e2ediag:\n    image: ghcr.io/a/c" + d + "\n    pid: host\n",
 		"e2e model fault":    "services:\n  agentvm:\n    image: ghcr.io/a/b" + d + "\n    command: [\"-socket\", \"/s\", \"-e2e-model-fault\", \"kimi-k3=slow\"]\n",
+		// A per-task runner's name (the per-task sandbox design) only in a release with unlockd, where the exact shape applies.
+		"runner-00 before unlockd": "services:\n  agentd:\n    image: ghcr.io/a/b" + d + "\n  runner-00:\n    image: ghcr.io/a/c" + d + "\n",
 	} {
 		if _, err := ComposeImages(bad); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -182,8 +184,12 @@ func TestComposeImagesE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if images, err := ComposeImages(string(compose)); err != nil || len(images) != 6 {
+	if images, err := ComposeImages(string(compose)); err != nil || len(images) != 5+28 {
 		t.Fatalf("this folder's compose: %v %v", images, err)
+	}
+	// v0.23.0's, live today (one runner): still taken.
+	if images, err := ComposeImages(string(v023Compose(t))); err != nil || len(images) != 6 {
+		t.Fatalf("v0.23.0's compose: %v %v", images, err)
 	}
 }
 
@@ -195,10 +201,29 @@ func TestSandboxFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := SandboxFacts(string(compose))
-	if !strings.HasPrefix(f["brain sandbox"], "gVisor ") || !strings.HasSuffix(f["brain sandbox"], " (systrap, rootless runsc), no network") ||
+	if !strings.HasPrefix(f["brain sandbox"], "gVisor ") || !strings.HasSuffix(f["brain sandbox"], " (systrap, rootless runsc), no network, one per task, own uid and limits") ||
 		len(f["gvisor runsc sha256"]) != 64 || len(f["brain binary sha256"]) != 64 || f["gvisor release"] == "" ||
 		!strings.Contains(string(compose), `"-runsc-sha256", "`+f["gvisor runsc sha256"]+`"`) {
 		t.Fatalf("facts %v", f)
+	}
+	// v0.23.0's one runner: as the Security panel showed it.
+	if f := SandboxFacts(string(v023Compose(t))); f["brain sandbox"] != "gVisor 20261012.0 (systrap, rootless runsc), no network" {
+		t.Fatalf("v0.23.0: %v", f)
+	}
+	// The per-task runners say "one per task" only when every runner has -max 1 and -one-life, the same command, a
+	// uid of its own (not root), limits and its own socket volume.
+	base := string(compose)
+	for name, c := range map[string]string{
+		"a runner with -max 4": inService(t, base, "runner-03", `"-max", "1"`, `"-max", "4"`),
+		"no -one-life":         strings.ReplaceAll(base, `, "-one-life"]`, `]`),
+		"two runners, one uid": inService(t, base, "runner-03", `user: "20003:10003"`, `user: "20002:10003"`),
+		"a runner as root":     inService(t, base, "runner-03", `user: "20003:10003"`, `user: "0:10003"`),
+		"a runner, no limit":   inService(t, base, "runner-03", "    pids_limit: 128\n", ""),
+		"a shared volume":      inService(t, base, "runner-03", "runnersock-03:/run/tacy/runner", "runnersock-02:/run/tacy/runner"),
+	} {
+		if f := SandboxFacts(c); strings.Contains(f["brain sandbox"], "one per task") || f["gvisor release"] == "" {
+			t.Errorf("%s: %v", name, f)
+		}
 	}
 	runner := func(cmd string) string {
 		return "services:\n  runner:\n    image: ghcr.io/a/b" + d + "\n    network_mode: none\n    command: [" + cmd + "]\n"

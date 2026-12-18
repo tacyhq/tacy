@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -39,6 +40,9 @@ type schedEnv struct {
 	*safeEnv
 	me    *runauth.Asker
 	store *trigger.MemStore
+	// tag is the relay's account tag call sends (X-Agent-User, which taskGuard puts in the context); "": a fresh one
+	// per call (each call another account's, so tests about other things never meet the new-space cap per tag).
+	tag string
 }
 
 func newSchedEnv(t *testing.T, replies ...string) *schedEnv {
@@ -54,7 +58,7 @@ func newSchedEnvWith(t *testing.T, o safeOpts, replies ...string) *schedEnv {
 	}
 	s := e.s
 	holders, results := &trigger.MemHolders{}, &trigger.MemResults{}
-	dir := &trigger.HolderDirectory{Firm: "f_chat", Store: holders}
+	dir := &trigger.HolderDirectory{Firm: "f_chat", Store: holders, Check: runauth.CheckHolderKey} // as agentd wires it (main.go)
 	s.dir, s.holders, s.results = dir, holders, results
 	s.triggers = trigger.New(trigger.Config{Firm: "f_chat", Dir: dir, Store: e.store, IDKey: []byte("agentd id key"), Trusted: s.safety.OperatorTime,
 		Collect: results})
@@ -65,11 +69,17 @@ func newSchedEnvWith(t *testing.T, o safeOpts, replies ...string) *schedEnv {
 
 func (e *schedEnv) vm() []byte { return e.vmKey.PublicKey().Bytes() }
 
-// call posts body to a schedules handler and returns the status and the decoded answer.
+// call posts body to a schedules handler, with the relay's tag e.tag, and returns the status and the decoded answer.
 func (e *schedEnv) call(h http.HandlerFunc, body any) (int, map[string]any) {
+	return e.callAs(cmp.Or(e.tag, randomHex(16)), h, body)
+}
+
+// callAs is call with the relay's tag tag ("": none).
+func (e *schedEnv) callAs(tag string, h http.HandlerFunc, body any) (int, map[string]any) {
 	b, _ := jsonv2.Marshal(body)
 	w := httptest.NewRecorder()
-	h(w, httptest.NewRequest("POST", "/schedules/x", bytes.NewReader(b)))
+	r := httptest.NewRequest("POST", "/schedules/x", bytes.NewReader(b))
+	h(w, r.WithContext(withUser(r.Context(), tag)))
 	var out map[string]any
 	json.Unmarshal(w.Body.Bytes(), &out)
 	return w.Code, out

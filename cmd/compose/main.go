@@ -10,10 +10,13 @@
 //   - agentd (./app, service "agentd"): the front door and the runtime (journal and queue, the harness to the
 //     brain). No network at all (network_mode none) and no keys: it checks the relay's signatures with the pinned
 //     -relay-auth-key (its public half; no environment).
-//   - runnerd (./cmd/runnerd, service "runner"): runs the brain (./cmd/brain, our agent loop, untrusted) in a gVisor
-//     sandbox for agentd: no network, no keys, no capabilities, rootless runsc, Docker's seccomp profile off (runsc
-//     brings its own), memory and process limits on the container. The brain's sandbox has a root holding only its
-//     binary, no network, and its one link to agentd, a socketpair end passed in as fd 3 (harness/v1). Its image
+//   - runnerd (./cmd/runnerd, services "runner-00" … "runner-27", the per-task sandbox design §3): each runs the brain of one task
+//     (./cmd/brain, our agent loop, untrusted) in a gVisor sandbox for agentd, one sandbox per container life (-max 1
+//     -one-life: the container exits after its task and Docker starts it fresh), each as its own uid with its own
+//     socket volume, IPC namespace, tmpfs mounts, memory and thread limits and CPU weight: no network, no keys, no
+//     capabilities, rootless runsc, Docker's seccomp profile off (runsc brings its own; runnerd's PID 1 filters its
+//     own calls). The brain's sandbox has a root holding only its binary (the image's /tacy/brain-root, root's,
+//     read-only), no network, and its one link to agentd, a socketpair end passed in as fd 3 (harness/v1). Its image
 //     holds runnerd, the brain and gVisor (Google's release, pinned by sha256: see gvisorLayer).
 //   - gatewayd (./cmd/gatewayd, service "agentvm"): the only container with a network. The model gateway and the
 //     web connector; it leases each key from vaultd per call, scans and redacts (leakscan), and forwards the
@@ -143,18 +146,29 @@ const (
 const stateURL = "https://chat.tacy.io"
 
 // socketVolumes are the only volumes: a tmpfs each (nothing on the disk), owned and moded for the two containers
-// that share it (as setup's -dir sets them too). opssock is gatewayd's ops socket for vaultd's fixed calls (the key
-// service and the sealed-state API): vaultd's primary group is gatewayd's.
+// that share it (as setup's -dir sets them too). runnersock-NN: runner NN's socket (its uid's, agentd's group), one
+// volume per runner so no runner can reach another's (the per-task sandbox design §3, review 2 M1). opssock is gatewayd's ops socket for
+// vaultd's fixed calls (the key service and the sealed-state API): vaultd's primary group is gatewayd's.
 // unlockagent, unlockvault: unlockd's sockets for agentd and vaultd (group unlockd's, which each joins; the uid is
 // checked by SO_PEERCRED); unlockgw: gatewayd's unlock socket for unlockd's fixed calls (unlockd joins gatewayd's group).
-var socketVolumes = []struct{ name, uid, gid, mode string }{
-	{"runnersock", runnerdUID, agentdUID, "0750"},
+var socketVolumes = append(runnerVolumes(), []socketVolume{
 	{"agentsock", agentdUID, gatewaydUID, "0770"},
 	{"vaultsock", vaultdUID, gatewaydUID, "0750"},
 	{"opssock", gatewaydUID, gatewaydUID, "0750"},
 	{"unlockagent", unlockdUID, unlockdUID, "0750"},
 	{"unlockvault", unlockdUID, unlockdUID, "0750"},
 	{"unlockgw", gatewaydUID, gatewaydUID, "0750"},
+}...)
+
+type socketVolume struct{ name, uid, gid, mode string }
+
+// runnerVolumes are the runners' socket volumes, runnersock-00 … (runnerNN).
+func runnerVolumes() []socketVolume {
+	var v []socketVolume
+	for k := range runners {
+		v = append(v, socketVolume{"runnersock-" + runnerNN(k), runnerUID(k), agentdUID, "0750"})
+	}
+	return v
 }
 
 // relayAuthKey is the public half of the relay's request-signing key (purpose relay-auth; ../relay, the keys plan §3.4):
@@ -176,22 +190,38 @@ const relayAuthKey = "ed25519:HwAuJy8LJPfmHSB0nECuC9OD2PzXVKVn7+wdm89pWIo="
 // anyway). Since v0.4.0 runnerd's socket directory is a new volume (runnersock); the brain's (brainsock2, and
 // brainsock before it) is no longer named and stays on disk as it was, for a rollback. The agent socket directory is
 // reset at every start, so it needs nothing. The build-on-CVM composes' volumes (bin, gocache, gomod) aren't named
-// here and stay on disk unused, so a rollback to one finds its cached binaries.
+// here and stay on disk unused, so a rollback to one finds its cached binaries. Since the per-task sandbox design each runner has its own
+// socket volume (runnersock-NN), every one a tmpfs; v0.23.x's runnersock is no longer named.
 const (
 	agentdUID   = verifier.AgentdUID
 	gatewaydUID = "10001"
 	vaultdUID   = "10002"
-	runnerdUID  = "10004" // its primary group is agentd's, so its socket is agentd's to open
 	unlockdUID  = verifier.UnlockdUID
 )
 
 // The brain runs as 65534 (nobody) inside its sandbox (sandbox/runsc.go), in a user namespace of runnerd's.
 
-// The runner's container limits, which bound every sandbox in it (rootless runsc runs with --ignore-cgroups).
+// The runner containers (the per-task sandbox design §3, §7): runners of them, runner NN as uid verifier.RunnerUIDBase+NN with agentd's
+// group (so its socket is agentd's to open), each serving one brain sandbox per container life. 28 = 24 tasks
+// (agentd's -max-runs), 2 ready brains, 2 runners restarting. The limits are each container's own (rootless runsc
+// runs with --ignore-cgroups), so they bound its one sandbox; the brain's GOMEMLIMIT (runner.BrainGoMemLimit) stays
+// under runnerMem. CPU weights (cpu_shares): with 24 busy brains gatewayd keeps about a fifth of the CPU and agentd a
+// tenth (the per-task sandbox design §7). The verifier pins the form exactly and these numbers within bounds (verifier.ReleaseShape),
+// so they can be tuned in a VM release alone; the count too (verifier.MinRunners to MaxRunners).
 const (
-	runnerMem  = "640m"
-	runnerPids = "512"
+	runners           = 28
+	runnerMem         = "256m"
+	runnerPids        = "128"
+	runnerCPUShares   = "1024"
+	agentdCPUShares   = "4096"
+	gatewaydCPUShares = "8192"
+	runnerTmpfs       = "32m" // runsc's state (exec: runsc's own files); the brain's root is the image's
+	runnerTmp         = "16m"
 )
+
+// runnerNN is runner k's two-digit number; runnerUID its uid.
+func runnerNN(k int) string  { return fmt.Sprintf("%02d", k) }
+func runnerUID(k int) string { return itoa(verifier.RunnerUIDBase + k) }
 
 // bins are the binaries: name (its path /tacy/<name> in an image) and package.
 var bins = []struct{ name, pkg string }{
@@ -239,10 +269,11 @@ const (
 // it is a release (the attested compose names it).
 const dnsTLS = "dns.quad9.net@9.9.9.9:853,149.112.112.112:853"
 
-// agentdArgs is agentd's command: its sockets, the relay's signing key, unlockd's socket (its keys and its quotes;
-// its sealed state at the chat Worker), and the trust roots.
+// agentdArgs is agentd's command: the runners (runner NN's socket at /run/tacy/runner-NN/runner.sock, its listener
+// checked to be uid verifier.RunnerUIDBase+NN), its sockets, the relay's signing key, unlockd's socket (its keys and
+// its quotes; its sealed state at the chat Worker), and the trust roots.
 func agentdArgs(relayKey string) []string {
-	return append([]string{"-runner-socket", "/run/tacy/runner/runner.sock",
+	return append([]string{"-runners", itoa(runners), "-runner-uid", itoa(verifier.RunnerUIDBase), "-runner-dir", verifier.RunnerDir,
 		"-gateway-socket", "/run/tacy/agent/gateway.sock", "-listen-unix", "/run/tacy/agent/http.sock", "-listen-uid", gatewaydUID,
 		"-listen-gid", gatewaydUID, "-mem-limit-mib", "600", "-relay-auth-key", relayKey,
 		"-unlock-socket", "/run/tacy/unlock/agentd.sock", "-state", "relay"}, safetyArgs()...)
@@ -313,19 +344,28 @@ func pullArgs(genesis string) []string {
 
 // images are the images: name (under Registry; its entrypoint is the binary of that name), the other binaries in
 // its layer, and whether it carries gVisor (its own layer, /tacy/gvisor). Every binary is in exactly one image; the
-// brain runs inside runnerd's sandbox, so it ships in runnerd's image. Adding a binary: an entry in bins, here, and
-// a service below that uses its image.
+// brain runs inside runnerd's sandbox, so it ships in runnerd's image, as the only file of the brain's root
+// (verifier.BrainRoot, /tacy/brain-root/brain: the directory and the binary root's, mode 0555, so no uid but root
+// can change either; runnerd's -brain-root checks it, sandbox.CheckBrainRoot). Adding a binary: an entry in bins,
+// here, and a service below that uses its image.
 var images = []struct {
 	name   string
-	with   []string
+	with   []withBin
 	gvisor bool
 }{
 	{name: "agentd"},
 	{name: "gatewayd"},
-	{name: "runnerd", with: []string{"brain"}, gvisor: true},
+	{name: "runnerd", with: []withBin{{bin: "brain", path: strings.TrimPrefix(verifier.BrainRoot, "/tacy/") + "/brain", dirMode: 0o555}}, gvisor: true},
 	{name: "setup"},
 	{name: "unlockd"},
 	{name: "vaultd"},
+}
+
+// withBin is another binary in an image's layer: at path under /tacy/, its directory dirMode if set (it then holds
+// only that binary; 0: 0755).
+type withBin struct {
+	bin, path string
+	dirMode   int64
 }
 
 // gvisorDir is where runnerd's image holds gVisor: runsc, and gvisor-bin/ next to it.
@@ -369,14 +409,15 @@ var epoch = time.Unix(0, 0).UTC()
 
 // file is one file of a layer: its path under /tacy/ and its bytes (mode 0555).
 type file struct {
-	path string
-	data []byte
-	mode int64 // 0: 0555 (a binary)
+	path    string
+	data    []byte
+	mode    int64 // 0: 0555 (a binary)
+	dirMode int64 // 0: its directory is 0755 like the others; else that mode, and the directory holds only this file
 }
 
 // filesLayer is a deterministic gzip'd tar holding the files under /tacy/ (0555) in sorted order, each after its
-// directories (0755), owner 0:0, time 0. compress/gzip's output depends only on the input and the Go version, which
-// is pinned.
+// directories (0755, or a file's dirMode), owner 0:0, time 0. compress/gzip's output depends only on the input and
+// the Go version, which is pinned.
 func filesLayer(files []file) ([]byte, error) {
 	files = append([]file(nil), files...)
 	sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
@@ -386,7 +427,7 @@ func filesLayer(files []file) ([]byte, error) {
 		return nil, err
 	}
 	tw := tar.NewWriter(gz)
-	dirs := map[string]bool{}
+	dirs, own := map[string]bool{}, map[string]bool{} // own: a directory of a file's dirMode
 	write := func(h *tar.Header, data []byte) error {
 		h.ModTime, h.Format = epoch, tar.FormatUSTAR
 		if err := tw.WriteHeader(h); err != nil {
@@ -401,9 +442,18 @@ func filesLayer(files []file) ([]byte, error) {
 		}
 		parts := strings.Split("tacy/"+f.path, "/")
 		for i := 1; i < len(parts); i++ {
-			if d := strings.Join(parts[:i], "/") + "/"; !dirs[d] {
+			d := strings.Join(parts[:i], "/") + "/"
+			parent := i == len(parts)-1
+			if own[d] || parent && f.dirMode != 0 && dirs[d] {
+				return nil, fmt.Errorf("layer path %q: %s holds only one file (its own mode)", f.path, d)
+			}
+			if !dirs[d] {
 				dirs[d] = true
-				if err := write(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: 0o755}, nil); err != nil {
+				mode := int64(0o755)
+				if parent && f.dirMode != 0 {
+					mode, own[d] = f.dirMode, true
+				}
+				if err := write(&tar.Header{Name: d, Typeflag: tar.TypeDir, Mode: mode}, nil); err != nil {
 					return nil, err
 				}
 			}
@@ -693,16 +743,16 @@ func build() (*Release, error) {
 				layers = append(layers, *l)
 			}
 		}
-		files := []file{{path: im.name, data: bin[im.name]}}
+		files, names := []file{{path: im.name, data: bin[im.name]}}, []string{im.name}
 		for _, w := range im.with {
-			files = append(files, file{path: w, data: bin[w]})
+			files, names = append(files, file{path: w.path, data: bin[w.bin], dirMode: w.dirMode}), append(names, w.bin)
 		}
 		by := "tacy cmd/compose:"
-		for _, f := range files {
-			if f.data == nil || used[f.path] {
-				return nil, fmt.Errorf("image %s: binary %s isn't built or is in another image", im.name, f.path)
+		for i, f := range files {
+			if f.data == nil || used[names[i]] {
+				return nil, fmt.Errorf("image %s: binary %s isn't built or is in another image", im.name, names[i])
 			}
-			used[f.path] = true
+			used[names[i]] = true
 			by += " /tacy/" + f.path
 		}
 		gz, err := filesLayer(files)
@@ -770,10 +820,14 @@ func generateWith(r *Release, p releasePins) (string, error) {
 	b.WriteString(`# Generated by go run ./cmd/compose from the agent VM source. Don't edit by hand.
 #
 # Five processes (docs/22, the keys plan §11.2), each in its own container with its own uid, linked only by unix
-# sockets: agentd (front door and runtime; no network), runner (runnerd: the brain in a gVisor sandbox, rootless
-# runsc; no network, no keys, no capabilities), gatewayd (service "agentvm": the only network and the only way
-# in), vaultd (the API keys; no network) and unlockd (the split-key unlock: the only one with dstack's socket and
-# the root key; no network). A one-shot setup container (root, no network) gives them their directories first.
+# sockets: agentd (front door and runtime; no network), runnerd (the brain in a gVisor sandbox, rootless runsc; no
+# network, no keys, no capabilities), gatewayd (service "agentvm": the only network and the only way in), vaultd
+# (the API keys; no network) and unlockd (the split-key unlock: the only one with dstack's socket and the root key;
+# no network). A one-shot setup container (root, no network) gives them their directories first.
+# runnerd runs in ` + itoa(runners) + ` containers, runner-00 to runner-` + runnerNN(runners-1) + ` (the per-task sandbox design): each serves one task's brain sandbox per
+# container life (-max 1 -one-life: it exits after its task and Docker starts it fresh), as its own uid
+# (` + runnerUID(0) + `+NN, agentd's group) with its own socket volume, IPC namespace, tmpfs, memory and thread limits
+# and CPU weight. The brain's root is the image's ` + verifier.BrainRoot + ` (root's, read-only).
 `)
 	if cfd.bin != nil && !cfd.confined {
 		b.WriteString(`# The tunnel: our patched, reproducibly built cloudflared (` + cftunnel.BinPath + `, sha256
@@ -820,6 +874,20 @@ func generateWith(r *Release, p releasePins) (string, error) {
 		}
 		b.WriteString("    command: [" + strings.Join(q, ", ") + "]\n")
 	}
+	// mounts writes a volumes list.
+	mounts := func(m ...string) {
+		b.WriteString("    volumes:\n")
+		for _, v := range m {
+			b.WriteString("      - " + v + "\n")
+		}
+	}
+	// runnerMounts: each runner's socket volume where setup and agentd mount it (verifier.RunnerDir/runner-NN).
+	var runnerMounts, runnerDirs []string
+	for k := range runners {
+		nn := runnerNN(k)
+		runnerMounts = append(runnerMounts, "runnersock-"+nn+":"+verifier.RunnerDir+"/runner-"+nn)
+		runnerDirs = append(runnerDirs, "-dir", verifier.RunnerDir+"/runner-"+nn+"="+runnerUID(k)+":"+agentdUID+":0750")
+	}
 	// service: a long-running process's container. opts are extra security options (the runner's).
 	service := func(svc, img, user string, network bool, opts ...string) {
 		b.WriteString("  " + svc + ":\n    image: " + ref[img] + "\n    entrypoint: [\"/tacy/" + img + "\"]\n")
@@ -846,8 +914,8 @@ func generateWith(r *Release, p releasePins) (string, error) {
 	}
 	// setup: root, no network, only the capabilities chown, chmod and rm on others' files need. Socket directories,
 	// each in a volume only its two containers mount: agentd's HTTP socket and gatewayd's gateway/v0 socket (agentd,
-	// gatewayd by group); vaultd's socket (gatewayd may only enter); runnerd's socket (runnerd listens, agentd may
-	// only enter). Nothing else: no process keeps anything on a disk (v0.20.0).
+	// gatewayd by group); vaultd's socket (gatewayd may only enter); each runner's socket (that runner listens, agentd
+	// may only enter). Nothing else: no process keeps anything on a disk (v0.20.0).
 	b.WriteString(`services:
   setup:
     image: ` + ref["setup"] + `
@@ -863,43 +931,36 @@ func generateWith(r *Release, p releasePins) (string, error) {
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
     security_opt: ["no-new-privileges:true"]
-    volumes:
-      - agentsock:/run/tacy/agent
-      - vaultsock:/run/tacy/vault
-      - runnersock:/run/tacy/runner
-      - opssock:/run/tacy/ops
-      - unlockagent:/run/tacy/unlock
-      - unlockvault:/run/tacy/unlockv
-      - unlockgw:/run/tacy/unlockgw
 `)
+	setupMounts := append(append([]string{"agentsock:/run/tacy/agent", "vaultsock:/run/tacy/vault"}, runnerMounts...),
+		"opssock:/run/tacy/ops", "unlockagent:/run/tacy/unlock", "unlockvault:/run/tacy/unlockv", "unlockgw:/run/tacy/unlockgw")
 	// key_provider none: no pre-launch script makes unlockd's cache directory, so setup does (host /run, tmpfs); and
 	// agentd's task queue directory (V1-DESIGN §6.2, verifier.TasksRules), for agentd's uid alone.
 	var unlockCache []string
 	if p.keysInVM {
-		b.WriteString("      - " + verifier.UnlockCacheDir + ":" + verifier.UnlockCacheDir + "\n")
-		b.WriteString("      - " + verifier.TasksDir + ":" + verifier.TasksDir + "\n")
+		setupMounts = append(setupMounts, verifier.UnlockCacheDir+":"+verifier.UnlockCacheDir, verifier.TasksDir+":"+verifier.TasksDir)
 		unlockCache = []string{"-dir", verifier.UnlockCacheDir + "=" + unlockdUID + ":" + unlockdUID + ":0700",
 			"-dir", verifier.TasksDir + "=" + agentdUID + ":" + agentdUID + ":0700"}
 	}
-	args(append([]string{"-dir", "/run/tacy/agent=" + agentdUID + ":" + gatewaydUID + ":0770",
-		"-dir", "/run/tacy/vault=" + vaultdUID + ":" + gatewaydUID + ":0750",
-		"-dir", "/run/tacy/runner=" + runnerdUID + ":" + agentdUID + ":0750",
-		"-dir", "/run/tacy/ops=" + gatewaydUID + ":" + gatewaydUID + ":0750",
-		"-dir", "/run/tacy/unlock=" + unlockdUID + ":" + unlockdUID + ":0750",
-		"-dir", "/run/tacy/unlockv=" + unlockdUID + ":" + unlockdUID + ":0750",
-		"-dir", "/run/tacy/unlockgw=" + gatewaydUID + ":" + gatewaydUID + ":0750"}, unlockCache...)...)
+	mounts(setupMounts...)
+	setupDirs := append([]string{"-dir", "/run/tacy/agent=" + agentdUID + ":" + gatewaydUID + ":0770",
+		"-dir", "/run/tacy/vault=" + vaultdUID + ":" + gatewaydUID + ":0750"}, runnerDirs...)
+	args(append(append(setupDirs, "-dir", "/run/tacy/ops="+gatewaydUID+":"+gatewaydUID+":0750",
+		"-dir", "/run/tacy/unlock="+unlockdUID+":"+unlockdUID+":0750",
+		"-dir", "/run/tacy/unlockv="+unlockdUID+":"+unlockdUID+":0750",
+		"-dir", "/run/tacy/unlockgw="+gatewaydUID+":"+gatewaydUID+":0750"), unlockCache...)...)
+	// agentd: every runner's socket volume (it dials runner NN at /run/tacy/runner-NN/runner.sock and checks the
+	// listener's uid), its CPU weight 4 runners'.
 	service("agentd", "agentd", agentdUID+":"+agentdUID, false)
 	b.WriteString(`    group_add: ["` + gatewaydUID + `", "` + unlockdUID + `"]
-    volumes:
-      - runnersock:/run/tacy/runner
-      - agentsock:/run/tacy/agent
-      - unlockagent:/run/tacy/unlock
-`)
+    cpu_shares: ` + agentdCPUShares + "\n")
+	agentdMounts := append(append([]string(nil), runnerMounts...), "agentsock:/run/tacy/agent", "unlockagent:/run/tacy/unlock")
 	agentd := agentdArgs(p.relayAuthKey)
 	if p.keysInVM { // the task queue in the host tmpfs setup made (TD memory): open tasks survive container restarts
-		b.WriteString("      - " + verifier.TasksDir + ":" + verifier.TasksDir + "\n")
+		agentdMounts = append(agentdMounts, verifier.TasksDir+":"+verifier.TasksDir)
 		agentd = append(agentd, "-tasks-dir", verifier.TasksDir)
 	}
+	mounts(agentdMounts...)
 	if p.relayAuthKey == "" {
 		return "", fmt.Errorf("relayAuthKey isn't pinned (the keys plan §3.4): agentd would take no request")
 	}
@@ -907,22 +968,29 @@ func generateWith(r *Release, p releasePins) (string, error) {
 		return "", fmt.Errorf("kmsID and stateURL aren't pinned (the keys plan §11): the VM would have no keys")
 	}
 	args(agentd...)
-	// runner: rootless runsc needs no capabilities, only Docker's seccomp profile off (it refuses the user and mount
-	// namespaces runsc makes; runsc filters its own sandbox and gofer). The container's memory and pids limits bound
-	// every sandbox in it (runsc runs with --ignore-cgroups). A tmpfs holds runsc's state and the brain's root; it
-	// must allow exec (Docker's default tmpfs is noexec, and gVisor maps the brain's binary from it). runnerd checks
-	// that the gVisor release and runsc hash it's given are the ones it was built with, and the brain's hash.
-	service("runner", "runnerd", runnerdUID+":"+agentdUID, false, "seccomp:unconfined")
-	b.WriteString(`    mem_limit: ` + runnerMem + `
+	// The runners: rootless runsc needs no capabilities, only Docker's seccomp profile off (it refuses the user and
+	// mount namespaces runsc makes; runsc filters its own sandbox and gofer, runnerd's PID 1 its own calls). Each
+	// container's memory and pids limits bound its one sandbox (runsc runs with --ignore-cgroups). Its exec tmpfs holds
+	// runsc's state; the brain's root is the image's (-brain-root, root's, read-only), never a copy its uid could
+	// change. runnerd checks that the gVisor release and runsc hash it's given are the ones it was built with, and the
+	// brain's hash and root. ipc private: no other container can join its IPC namespace. Its socket volume is its own,
+	// mounted by agentd and setup only; PID 1 accepts one connection from agentd's uid, then exits with its task.
+	for k := range runners {
+		nn, uid := runnerNN(k), runnerUID(k)
+		service("runner-"+nn, "runnerd", uid+":"+agentdUID, false, "seccomp:unconfined")
+		b.WriteString(`    ipc: private
+    mem_limit: ` + runnerMem + `
     memswap_limit: ` + runnerMem + `
     pids_limit: ` + runnerPids + `
-    tmpfs: ["/run/runner:exec,size=64m,mode=0700,uid=` + runnerdUID + `,gid=` + agentdUID + `", "/tmp:size=16m"]
-    volumes:
-      - runnersock:/run/tacy/runner
+    cpu_shares: ` + runnerCPUShares + `
+    tmpfs: ["/run/runner:exec,size=` + runnerTmpfs + `,mode=0700,uid=` + uid + `,gid=` + agentdUID + `", "/tmp:size=` + runnerTmp + `"]
 `)
-	args("-socket", "/run/tacy/runner/runner.sock", "-agent-uid", agentdUID,
-		"-gvisor", gvisorDir, "-gvisor-release", sandbox.GVisorRelease, "-runsc-sha256", runscSum,
-		"-brain", "/tacy/brain", "-brain-sha256", brainSum, "-dir", "/run/runner", "-platform", "systrap", "-rootless")
+		mounts("runnersock-" + nn + ":/run/tacy/runner")
+		args("-socket", "/run/tacy/runner/runner.sock", "-agent-uid", agentdUID,
+			"-gvisor", gvisorDir, "-gvisor-release", sandbox.GVisorRelease, "-runsc-sha256", runscSum,
+			"-brain-root", verifier.BrainRoot, "-brain-sha256", brainSum, "-dir", "/run/runner", "-platform", "systrap", "-rootless",
+			"-max", "1", "-one-life")
+	}
 	launch := cfd.bin != nil && !cfd.confined // the in-container tunnel: gatewayd's launcher (review H1)
 	if launch {
 		// Root with SETUID and SETGID only (verifier.GatewaydLaunchException): the launcher starts gatewayd as its uid
@@ -935,6 +1003,8 @@ func generateWith(r *Release, p releasePins) (string, error) {
 	} else {
 		service("agentvm", "gatewayd", gatewaydUID+":"+gatewaydUID, true)
 	}
+	// Every model call, the reader and image decoding run here: 8 runners' CPU weight (the per-task sandbox design §7, review 2 L5).
+	b.WriteString("    cpu_shares: " + gatewaydCPUShares + "\n")
 	if !cfd.noListen {
 		b.WriteString(`    ports:
       - "8080:8080"

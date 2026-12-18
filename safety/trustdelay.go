@@ -48,6 +48,15 @@ import (
 // names the list's seq and the items it expedites. The admin key alone can't skip the delay. A list whose override
 // doesn't verify is refused whole, as a holder refuses such a policy. An older verifier ignores the optional member
 // (it has no delay to skip).
+//
+// Google Cloud (platform dstack-gcp) counts at once, like dstack, from client generation 4 on (the per-task sandbox design §6): a device
+// with no record, a new install or a cleared browser included, takes a list naming it with no override, so a new list
+// seq (which drops the last list's override) never takes Google away from new devices for a day. It stays a list item:
+// a list that leaves it out turns Google off at once, and an override may still name it (older verifiers wait for it).
+// Its return is the exception: a verifier that took a list without it (TrustSeen.GCPWithdrawn) counts the next list
+// naming it like any addition, TrustDelay from when it sees it, or at once by an override naming it, so the trust-list
+// signing keys alone can't turn Google back on at once after a withdrawal, on devices that saw the withdrawal or began
+// during it. Earlier generations wait TrustDelay for it always.
 
 // TrustDelay is how long a trust-list addition waits at a verifier (split.PinDelay's default at the holders).
 const TrustDelay = 24 * time.Hour
@@ -68,6 +77,17 @@ const (
 	// revoked_releases (unrevoke:vX): not one of TrustItems (it depends on the verifier's record, not the list alone).
 	TrustItemUnrevoke = "unrevoke:"
 )
+
+// PlatformDstackGCP is Google Cloud's platform name in a trust list (verifier.PlatformDstackGCP), and
+// TrustItemGCP its item: counted at once unless this verifier saw it withdrawn (TrustSeen.GCPWithdrawn).
+const (
+	PlatformDstackGCP = "dstack-gcp"
+	TrustItemGCP      = TrustItemPlatform + PlatformDstackGCP
+)
+
+// GCPFirstListedSeq is the first production trust list that named dstack-gcp (seq 3, 2026-11-24): a record of an
+// earlier list never saw Google listed or withdrawn.
+const GCPFirstListedSeq = 3
 
 // MaxRevokedReleasesKept bounds a verifier's kept union of revoked releases (a list names at most 64).
 const MaxRevokedReleasesKept = 256
@@ -169,15 +189,23 @@ type TrustSeen struct {
 	// (a stolen admin key, or a server serving an older list beside a newer one) brings no retired epoch back. A
 	// retired epoch narrows trust, so it counts at once; raising it again needs no item.
 	MinUnlockEpoch uint32 `json:"min_unlock_epoch,omitzero"`
+	// GCPWithdrawn is when this verifier last took a list without platform dstack-gcp (a withdrawal; for a record
+	// begun on such a list, Google not yet trusted here), or the withdrawal a record copied from an earlier generation
+	// holds. Kept past the item's own TrustDelay memory of a withdrawal, until a listing has counted (Ripe; an override
+	// naming it counts at once); meanwhile dstack-gcp waits like any addition. Zero: every list this verifier took
+	// named it, so it counts at once. A client keeps this record under a key no earlier generation writes
+	// (packages/client-core trust-list.ts), since their verifiers drop the member when they rewrite a record.
+	GCPWithdrawn time.Time `json:"gcp_withdrawn,omitzero"`
 }
 
 // MaxTrustSeen bounds a record (a list has at most a few hundred items; withdrawn ones are kept TrustDelay).
 const MaxTrustSeen = 2048
 
 // ParseTrustSeen reads a record a verifier kept. Unreadable items are none: every item then waits (fail closed),
-// never counts at once. The revocations are read on their own (review2 L4): a record whose items or seq can't be
-// kept (too many items, a bad time, a seq above MaxTrustListSeq) keeps its revoked machines and releases; only a
-// record that isn't JSON at all loses them (the build's MachinesRevoked still apply).
+// never counts at once, but dstack-gcp, which a device with no record takes at once. The revocations are read on
+// their own (review2 L4): a record whose items or seq can't be kept (too many items, a bad time, a seq above
+// MaxTrustListSeq) keeps its revoked machines and releases, and the GCPWithdrawn mark; only a record that isn't JSON
+// at all loses them (the build's MachinesRevoked still apply).
 func ParseTrustSeen(b []byte) TrustSeen {
 	s := TrustSeen{Items: map[string]TrustItemState{}}
 	var raw map[string]jsontext.Value
@@ -209,6 +237,12 @@ func ParseTrustSeen(b []byte) TrustSeen {
 			s.MinUnlockEpoch = e
 		}
 	}
+	if v, ok := raw["gcp_withdrawn"]; ok {
+		var at time.Time
+		if json.Unmarshal(v, &at) == nil {
+			s.GCPWithdrawn = at
+		}
+	}
 	if v, ok := raw["revoked_releases"]; ok && json.Unmarshal(v, &releases) == nil {
 		releases = slices.DeleteFunc(releases, func(r string) bool { return !versionRe.MatchString(r) })
 		slices.Sort(releases)
@@ -229,10 +263,13 @@ func (s TrustSeen) Marshal() []byte {
 // Observe is s after list l was taken at now: an item new to s, or listed again after a withdrawal, is first seen
 // now; one s has that l doesn't list is withdrawn now; expedite (the items a verified emergency override names) count
 // from now - TrustDelay. A list older than the one s was last updated by changes nothing (a fallback to a kept list).
-// Withdrawn items are forgotten after TrustDelay (listed again, they are new).
+// Withdrawn items are forgotten after TrustDelay (listed again, they are new). A list without dstack-gcp, or a
+// withdrawal of it the record holds (a withdrawn item, or, in a record with a seq, no item at all), sets GCPWithdrawn,
+// kept until a listing of it counts.
 func (s TrustSeen) Observe(l *TrustList, expedite []string, now time.Time) TrustSeen {
 	out := TrustSeen{Seq: s.Seq, Items: make(map[string]TrustItemState, len(s.Items)), RevokedMachines: slices.Clone(s.RevokedMachines),
-		RevokedReleases: slices.Clone(s.RevokedReleases), OverlapEnded: s.OverlapEnded || l.OverlapEnded(), MinUnlockEpoch: s.MinUnlockEpoch}
+		RevokedReleases: slices.Clone(s.RevokedReleases), OverlapEnded: s.OverlapEnded || l.OverlapEnded(), MinUnlockEpoch: s.MinUnlockEpoch,
+		GCPWithdrawn: s.GCPWithdrawn}
 	if l != nil {
 		if e, err := l.MinUnlockEpoch(); err == nil {
 			out.MinUnlockEpoch = max(out.MinUnlockEpoch, e)
@@ -263,6 +300,29 @@ func (s TrustSeen) Observe(l *TrustList, expedite []string, now time.Time) Trust
 	if l == nil || l.Seq < s.Seq {
 		return out
 	}
+	// A withdrawal of dstack-gcp the record holds (one an earlier generation's verifier wrote into a record this one
+	// was copied from) marks it too, before listing it again forgets it.
+	if st, ok := s.Items[TrustItemGCP]; ok && st.Withdrawn.After(out.GCPWithdrawn) {
+		out.GCPWithdrawn = st.Withdrawn
+	}
+	// A record that took a list (Seq) and holds no dstack-gcp item at all, with no mark (go-live review v0.24.0 L1):
+	// its last list left Google out. An earlier generation's verifier forgets a withdrawn item a day after the
+	// withdrawal and never writes the mark, so its record looks like this a day after it saw Google withdrawn (or
+	// when every list it took was from before Google was listed). From GCPFirstListedSeq on only a withdrawal can
+	// leave it out, so: a withdrawal for this verifier, from now, and the next list naming Google waits like any
+	// addition. A record of an earlier list (seq 1 or 2) never saw Google listed or withdrawn and is treated like no
+	// record (the review of the L1 fix: such a device would otherwise have no agents for a day, Google being the only
+	// host). This generation's own records never look like this (a list without the
+	// item sets the mark, which stays until a listing counted, and a listing keeps the item).
+	if _, ok := s.Items[TrustItemGCP]; !ok && s.Seq >= GCPFirstListedSeq && out.GCPWithdrawn.IsZero() {
+		out.GCPWithdrawn = now
+	}
+	// Listed in the record since before its last withdrawal (two records merged, one of which missed the withdrawal):
+	// first seen no earlier than the withdrawal, as a merge does (trust-list.ts mergeSeen).
+	if st, ok := out.Items[TrustItemGCP]; ok && st.Withdrawn.IsZero() && st.First.Before(out.GCPWithdrawn) {
+		st.First = out.GCPWithdrawn
+		out.Items[TrustItemGCP] = st
+	}
 	items := append(TrustItems(l), unrevokes(out.RevokedReleases, l)...)
 	for _, it := range items {
 		if st, ok := out.Items[it]; !ok || !st.Withdrawn.IsZero() {
@@ -283,6 +343,15 @@ func (s TrustSeen) Observe(l *TrustList, expedite []string, now time.Time) Trust
 			st.First = now.Add(-TrustDelay)
 			out.Items[it] = st
 		}
+	}
+	// A list without dstack-gcp: a withdrawal, or (a record begun on such a list) Google not yet trusted here. Either
+	// way, its next listing is an addition for this verifier, not a platform it already counted.
+	if !slices.Contains(items, TrustItemGCP) {
+		out.GCPWithdrawn = now
+	}
+	// dstack-gcp's return has counted (a day listed since, or an override): it counts at once again from here.
+	if !out.GCPWithdrawn.IsZero() && out.Ripe(TrustItemGCP, now) {
+		out.GCPWithdrawn = time.Time{}
 	}
 	out.Seq = l.Seq
 	for len(out.Items) > MaxTrustSeen { // can't happen with valid lists; never grow without bound
@@ -322,6 +391,7 @@ type TrustPending struct {
 // fields that only narrow or are only parsed are l's own, plus every release s kept revoked whose un-revocation
 // (unrevoke:vX) doesn't count yet. The vm_release_floor is l's, raised to any floor s saw withdrawn less than
 // TrustDelay ago (a lowered floor keeps the old one in force). The overlap's end is l's or s's (OverlapEnded).
+// dstack-gcp counts at once, like dstack, unless s saw it withdrawn (GCPWithdrawn): then it waits like any addition.
 func (s TrustSeen) InForce(l *TrustList, now time.Time) (*TrustList, []TrustPending) {
 	in := *l
 	var pending []TrustPending
@@ -372,7 +442,7 @@ func (s TrustSeen) InForce(l *TrustList, now time.Time) (*TrustList, []TrustPend
 	}
 	in.Platforms = nil
 	for _, p := range l.Platforms {
-		if p == PlatformDstack || ripe(TrustItemPlatform+p) {
+		if p == PlatformDstack || (p == PlatformDstackGCP && s.GCPWithdrawn.IsZero()) || ripe(TrustItemPlatform+p) {
 			in.Platforms = append(in.Platforms, p)
 		}
 	}

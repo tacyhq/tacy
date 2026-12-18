@@ -128,12 +128,13 @@ func TestGCPShapedBootSetsRefused(t *testing.T) {
 }
 
 // Review L3: a split-key holder (Policy.RequireUnlockd) refuses a key release from a compose without unlockd;
-// kmsd's release check (no RequireUnlockd) keeps the releases before v1.
+// kmsd's release check (no RequireUnlockd) keeps the releases before v1. The compose is v0.23.0's without unlockd
+// (a release before v1 has the one runner: the per-task runners, the per-task sandbox design, come only with unlockd).
 func TestHolderRequiresUnlockd(t *testing.T) {
-	fc := string(fallbackCompose(t))
+	fc := string(kmsComposeOf(t, v023Compose(t)))
 	i, j := strings.Index(fc, "\n  unlockd:\n"), strings.Index(fc, "\nvolumes:\n")
 	if i < 0 || j < i {
-		t.Fatal("compose.yaml: no unlockd before volumes:")
+		t.Fatal("v0.23.0's compose: no unlockd before volumes:")
 	}
 	noUnlockd := fc[:i] + fc[j:]
 	if HasUnlockd(noUnlockd) {

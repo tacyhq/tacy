@@ -29,8 +29,8 @@ func TestComposeKeyModes(t *testing.T) {
 		if cacheOnSetup != inVM || keyMode != inVM || mounts != map[bool]int{true: 2, false: 1}[inVM] {
 			t.Errorf("keys in VM %v: setup's cache %v, unlockd's -key-mode none %v, %d cache mounts", inVM, cacheOnSetup, keyMode, mounts)
 		}
-		if n := strings.Count(out, "    ulimits:\n      core: 0\n"); n != 6 {
-			t.Errorf("keys in VM %v: %d services with ulimits core 0, want all 6", inVM, n)
+		if n := strings.Count(out, "    ulimits:\n      core: 0\n"); n != 5+runners {
+			t.Errorf("keys in VM %v: %d services with ulimits core 0, want all %d", inVM, n, 5+runners)
 		}
 		own, other := verifier.KeyProviderNone, verifier.KeyProviderKMS
 		ownScript, otherScript := &none, &memRoot

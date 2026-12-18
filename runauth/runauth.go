@@ -280,8 +280,9 @@ type Who struct {
 }
 
 // Check verifies a run request's where and who against this boot's EHBP key vm at now: the ids' shapes, the space
-// proof, the time, the nonce's shape and the identity's signature. It doesn't claim the nonce (Nonces) and doesn't
-// know whether the identity or seal key are the ones a firm's key log and space policy name (the caller checks that).
+// proof, the time, the nonce's shape, the identity's signature and, outside a firm's VM, that a tagged space id is
+// the signing identity's (spaceid.go). It doesn't claim the nonce (Nonces) and doesn't know whether the identity or
+// seal key are the ones a firm's key log and space policy name (the caller checks that).
 func Check(vm *ecdh.PrivateKey, r *proto.RunRequest, now time.Time) (Who, error) {
 	return check(vm, runFields(r), RequestLabel, Digest(r, vm.PublicKey().Bytes()), now)
 }
@@ -319,6 +320,10 @@ func check(vm *ecdh.PrivateKey, f fields, label string, d [32]byte, now time.Tim
 	}
 	if !ed25519.Verify(ed25519.PublicKey(key), signed(label, d), f.IdentitySig) {
 		return Who{}, errors.New("identity_sig doesn't verify")
+	}
+	// A tagged space id is its owner's (spaceid.go): every door, before any pin is read or made.
+	if err := checkSpaceID(f.Space, key); err != nil {
+		return Who{}, err
 	}
 	return Who{Space: f.Space, Seal: f.SpaceSeal, Identity: f.Identity, Key: f.IdentityKey}, nil
 }
@@ -375,21 +380,30 @@ func (n *Nonces) Claim(nonce string, signedAt int64) error {
 
 // ---- the request's side (cmd/client, cmd/e2e, agentclient and tests; the chat's browser has its own) -------------
 
-var b32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+var b32 = base32.NewEncoding(b32Alphabet).WithPadding(base32.NoPadding)
 
 // IDFrom is the canonical id with prefix for 16 bytes (the chat's ids.ts format).
 func IDFrom(prefix string, b [16]byte) string { return prefix + "_" + b32.EncodeToString(b[:]) }
 
-// NewID is a random canonical id with prefix.
+// NewID is a random canonical id with prefix. A random space id never begins with the tag (it would read as an
+// owner's id, spaceid.go): drawn again, as the chat's random space ids are.
 func NewID(prefix string) string {
-	var b [16]byte
-	rand.Read(b[:])
-	return IDFrom(prefix, b)
+	for {
+		var b [16]byte
+		rand.Read(b[:])
+		if id := IDFrom(prefix, b); prefix != "s" || !TaggedSpace(id) {
+			return id
+		}
+	}
 }
 
 // SpaceFor is a space id derived from a seal key (tools that keep only a key file, so their chain stays the same).
+// One that would begin with the tag is hashed again until it doesn't.
 func SpaceFor(seal *ecdh.PublicKey) string {
 	h := sha256.Sum256(append([]byte("tacy/v2/tool-space\x00"), seal.Bytes()...))
+	for TaggedSpace(IDFrom("s", [16]byte(h[:16]))) {
+		h = sha256.Sum256(h[:])
+	}
 	return IDFrom("s", [16]byte(h[:16]))
 }
 
@@ -413,6 +427,17 @@ func NewAsker() (*Asker, error) {
 		return nil, err
 	}
 	return &Asker{Space: NewID("s"), Seal: seal, Identity: NewID("i"), Key: key}, nil
+}
+
+// NewTaggedAsker is a fresh personal space whose id commits to its identity (SpaceIDFor), as a client of this
+// generation makes it with the Worker's tagged-id setting on.
+func NewTaggedAsker() (*Asker, error) {
+	a, err := NewAsker()
+	if err != nil {
+		return nil, err
+	}
+	a.Space = spaceIDOf(a.Key.Public().(ed25519.PublicKey))
+	return a, nil
 }
 
 // AskerFor is an Asker in seal's derived space (SpaceFor) with a fresh identity.

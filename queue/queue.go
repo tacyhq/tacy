@@ -94,6 +94,16 @@ var SchemaVersion = len(migrations)
 // delivered (v0.16.0): when an ended task's result reached its starter (harness.DeliveryStore), so it's deleted
 // soon after instead of after its keep. Ids and times only. An older release never deletes these rows with their task;
 // Open drops the ones whose task is gone.
+//
+// parked (the per-task sandbox design §4): the open tasks parked waiting on a person (harness.Store.SetParked), which a restarted runtime
+// keeps parked. Ids and times only. A release before it never reads the table: after a rollback it resumes such a
+// task in a brain as it always did, and Open drops the rows whose task is gone or ended (the runtime also drops a mark
+// on a task no longer waiting on a person: harness.Runtime.Restore).
+//
+// cancelled (the per-task sandbox design slice 7): the open tasks cancelled while a brain had the grace to send done
+// (harness.Store.SetCancelled), which a restarted runtime ends instead of resuming. Ids and times only. A release
+// before it never reads the table: after a rollback it resumes such a task as it always did, and Open drops the rows
+// whose task is gone or ended.
 var queueExtras = []struct {
 	missing string // a query that counts 0 while the change isn't made
 	change  string
@@ -104,6 +114,16 @@ var queueExtras = []struct {
 		at   INTEGER NOT NULL
 	);
 	CREATE INDEX delivered_at ON delivered (at);`},
+	{`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'parked'`,
+		`CREATE TABLE parked (
+		task TEXT PRIMARY KEY,
+		at   INTEGER NOT NULL
+	);`},
+	{`SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'cancelled'`,
+		`CREATE TABLE cancelled (
+		task TEXT PRIMARY KEY,
+		at   INTEGER NOT NULL
+	);`},
 }
 
 // applyQueueExtras makes the queueExtras not made yet, each in its own transaction.
@@ -212,7 +232,13 @@ func tidyAfterOlder(db *sql.DB) error {
 	if _, err := db.Exec(`DELETE FROM events WHERE task NOT IN (SELECT id FROM tasks)`); err != nil {
 		return err
 	}
-	_, err := db.Exec(`DELETE FROM delivered WHERE task NOT IN (SELECT id FROM tasks)`) // an older release deleted the task
+	if _, err := db.Exec(`DELETE FROM delivered WHERE task NOT IN (SELECT id FROM tasks)`); err != nil { // an older release deleted the task
+		return err
+	}
+	if _, err := db.Exec(`DELETE FROM parked WHERE task NOT IN (SELECT id FROM tasks WHERE ended = 0)`); err != nil { // ended or deleted by an older release
+		return err
+	}
+	_, err := db.Exec(`DELETE FROM cancelled WHERE task NOT IN (SELECT id FROM tasks WHERE ended = 0)`) // the same
 	return err
 }
 
@@ -268,13 +294,43 @@ func (s *Store) AddSteer(id string, st harness.Steer) error {
 	return err
 }
 
-func (s *Store) EndTask(id string, o harness.Outcome) error {
-	_, err := s.db.Exec(`UPDATE tasks SET ended = 1, outcome = ?, state = ?, sub = '', ended_at = ? WHERE id = ? AND ended = 0`,
-		o.State, harness.EndState(o.State), ms(time.Now()), id)
+func (s *Store) SetParked(id string, parked bool) error {
+	if !parked {
+		_, err := s.db.Exec(`DELETE FROM parked WHERE task = ?`, id)
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO parked (task, at) SELECT id, ? FROM tasks WHERE id = ? AND ended = 0
+		ON CONFLICT (task) DO NOTHING`, ms(time.Now()), id)
 	return err
 }
 
-const taskCols = `id, start, options, attempt, failures, state, sub, created_at, ended_at, outcome, taint`
+func (s *Store) SetCancelled(id string) error {
+	_, err := s.db.Exec(`INSERT INTO cancelled (task, at) SELECT id, ? FROM tasks WHERE id = ? AND ended = 0
+		ON CONFLICT (task) DO NOTHING`, ms(time.Now()), id)
+	return err
+}
+
+func (s *Store) EndTask(id string, o harness.Outcome) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE tasks SET ended = 1, outcome = ?, state = ?, sub = '', ended_at = ? WHERE id = ? AND ended = 0`,
+		o.State, harness.EndState(o.State), ms(time.Now()), id); err != nil {
+		return err
+	}
+	for _, q := range []string{`DELETE FROM parked WHERE task = ?`, `DELETE FROM cancelled WHERE task = ?`} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+const taskCols = `id, start, options, attempt, failures, state, sub, created_at, ended_at, outcome, taint,
+	EXISTS (SELECT 1 FROM parked WHERE parked.task = tasks.id AND tasks.ended = 0),
+	EXISTS (SELECT 1 FROM cancelled WHERE cancelled.task = tasks.id AND tasks.ended = 0)`
 
 func scanTask(row scanner) (harness.StoredTask, error) {
 	var t harness.StoredTask
@@ -282,7 +338,8 @@ func scanTask(row scanner) (harness.StoredTask, error) {
 	var created int64
 	var ended sql.NullInt64
 	var outcome sql.NullString
-	if err := row.Scan(&t.ID, &start, &opts, &t.Attempt, &t.Failures, &t.State, &t.Sub, &created, &ended, &outcome, &t.Taint); err != nil {
+	if err := row.Scan(&t.ID, &start, &opts, &t.Attempt, &t.Failures, &t.State, &t.Sub, &created, &ended, &outcome, &t.Taint,
+		&t.Parked, &t.Cancelled); err != nil {
 		return t, err
 	}
 	t.Start, t.Options, t.Outcome = start, opts, outcome.String
@@ -365,7 +422,7 @@ func (s *Store) DeleteTask(id string) error {
 	defer tx.Rollback()
 	for _, q := range []string{`DELETE FROM tasks WHERE id = ?`, `DELETE FROM steers WHERE task = ?`,
 		`DELETE FROM journal WHERE task = ?`, `DELETE FROM checkpoints WHERE task = ?`, `DELETE FROM events WHERE task = ?`,
-		`DELETE FROM delivered WHERE task = ?`} {
+		`DELETE FROM delivered WHERE task = ?`, `DELETE FROM parked WHERE task = ?`, `DELETE FROM cancelled WHERE task = ?`} {
 		if _, err := tx.Exec(q, id); err != nil {
 			return err
 		}

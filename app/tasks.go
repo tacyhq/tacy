@@ -298,7 +298,7 @@ func (s *server) taskStart(w http.ResponseWriter, r *http.Request) {
 	// Where and who (keys v2 spaces and identities): checked once, here; the task is made from what was verified.
 	err = s.verifyWho(&req.RunRequest, userFrom(r.Context()))
 	if err != nil && safety.CodeOf(err) == "" {
-		fail(w, 400, err.Error())
+		verifyFail(w, err)
 		return
 	}
 	var id string

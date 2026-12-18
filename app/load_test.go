@@ -121,8 +121,9 @@ func TestLoadRoute(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"v", "cpu_pct", "mem_pct", "mem_total_mb", "cpus", "load1", "running", "waiting", "queued", "slots", "queue_cap", "open",
-		"searches", "search_slots", "ended_5m", "p50_ms", "p95_ms", "uptime_s", "agentd_s", "boot", "drained", "standby"}
+	want := []string{"v", "cpu_pct", "mem_pct", "mem_total_mb", "cpus", "load1", "running", "waiting", "parked", "queued", "sandboxes",
+		"sandboxes_killed", "foreign_frames", "store_errors", "squat_holders", "squat_schedules", "squat_pins", "squats_dropped", "slots", "queue_cap", "open", "searches", "search_slots", "ended_5m", "p50_ms", "p95_ms",
+		"uptime_s", "agentd_s", "boot", "drained", "standby"}
 	if got := slices.Sorted(maps.Keys(raw)); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
 		t.Fatalf("fields %v, want %v", got, want)
 	}
@@ -143,7 +144,7 @@ func TestLoadRoute(t *testing.T) {
 	}
 	if a.V != 1 || a.Running != 1 || a.Queued != 0 || a.Open != 1 || a.Slots != defaultLimits.MaxRuns || a.QueueCap != defaultLimits.MaxQueue ||
 		a.Mem == nil || *a.Mem != 25 || a.MemTotalMB != 7812 || a.Load1 == nil || *a.Load1 != 0.4 || a.UptimeS != 5400 || len(a.Boot) != 12 ||
-		a.CPU == nil || a.SearchSlots != maxSearches || a.Drained || a.Standby {
+		a.CPU == nil || a.SearchSlots != maxSearches || a.Drained || a.Standby || a.Parked != 0 || a.Sandboxes < 1 || a.Foreign != 0 {
 		t.Fatalf("load %+v", a)
 	}
 

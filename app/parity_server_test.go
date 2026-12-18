@@ -60,7 +60,7 @@ func parityServerEnv(t *testing.T, mode string, model *httptest.Server, ps guard
 	if strings.HasSuffix(mode, "+runner") {
 		env = runnertest.Start(t)
 		t.Logf("brain sandbox: %s", env.Kind)
-		go runBrains(ctx, rt, env.Client)
+		go runBrains(ctx, rt, env.Client, runnertest.MaxSandboxes)
 	} else {
 		go localBrain(ctx, rt)
 	}

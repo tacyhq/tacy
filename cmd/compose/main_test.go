@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -100,7 +101,11 @@ func releaseOf(t *testing.T, compose []byte) *Release {
 		t.Fatal(err)
 	}
 	r := &Release{}
-	for svc, bin := range map[string]string{"setup": "setup", "agentd": "agentd", "runner": "runnerd", "agentvm": "gatewayd", "vaultd": "vaultd", "unlockd": "unlockd"} {
+	runner := "runner-00" // the per-task runners (the per-task sandbox design), each of runnerd's image; v0.23.x's one runner
+	if _, ok := doc.Services["runner"]; ok {
+		runner = "runner"
+	}
+	for svc, bin := range map[string]string{"setup": "setup", "agentd": "agentd", runner: "runnerd", "agentvm": "gatewayd", "vaultd": "vaultd", "unlockd": "unlockd"} {
 		r.Images = append(r.Images, Image{Name: bin, Ref: doc.Services[svc].Image})
 	}
 	for _, ln := range strings.Split(string(compose), "\n") {
@@ -134,6 +139,8 @@ type service struct {
 	MemLimit     string   `yaml:"mem_limit"`
 	MemswapLimit string   `yaml:"memswap_limit"`
 	PidsLimit    int      `yaml:"pids_limit"`
+	CPUShares    int      `yaml:"cpu_shares"`
+	IPC          string   `yaml:"ipc"`
 	Ulimits      struct {
 		Core *int `yaml:"core"`
 	} `yaml:"ulimits"`
@@ -310,10 +317,12 @@ func TestComposeLayout(t *testing.T) {
 		t.Fatal(err)
 	}
 	byName := services(t)
-	binOf := map[string]string{"setup": "setup", "agentd": "agentd", "runner": "runnerd", "agentvm": "gatewayd", "vaultd": "vaultd",
-		"unlockd": "unlockd"}
-	if len(byName) != len(binOf) || len(images) != len(binOf) {
-		t.Fatalf("%d services", len(byName))
+	binOf := map[string]string{"setup": "setup", "agentd": "agentd", "agentvm": "gatewayd", "vaultd": "vaultd", "unlockd": "unlockd"}
+	for k := range runners {
+		binOf["runner-"+runnerNN(k)] = "runnerd"
+	}
+	if len(byName) != len(binOf) || len(images) != len(binOf) || runners != 28 {
+		t.Fatalf("%d services, %d runners", len(byName), runners)
 	}
 	for name, bin := range binOf {
 		s, ok := byName[name]
@@ -330,7 +339,7 @@ func TestComposeLayout(t *testing.T) {
 			t.Errorf("%s: published ports %v", name, s.Ports)
 		}
 		sec := []string{"no-new-privileges:true"}
-		if name == "runner" {
+		if verifier.RunnerContainer(name) {
 			sec = append(sec, "seccomp:unconfined")
 		}
 		if !s.ReadOnly || len(s.CapDrop) != 1 || s.CapDrop[0] != "ALL" || strings.Join(s.SecurityOpt, ",") != strings.Join(sec, ",") {
@@ -376,44 +385,64 @@ func TestComposeLayout(t *testing.T) {
 	if agentd.User != agentdUID+":"+agentdUID || !strings.Contains(strings.Join(gw.Command, " "), "-agent-uid "+agentdUID+" ") {
 		t.Error("agentd's uid and gatewayd's -agent-uid differ")
 	}
-	if byName["runner"].User != runnerdUID+":"+agentdUID || byName["vaultd"].User != vaultdUID+":"+gatewaydUID || gw.User != "0:0" {
+	if byName["vaultd"].User != vaultdUID+":"+gatewaydUID || gw.User != "0:0" {
 		t.Error("uids")
+	}
+	uids := map[string]bool{agentdUID: true, gatewaydUID: true, vaultdUID: true, unlockdUID: true, "10006": true}
+	for k := range runners { // each runner its own uid, none another process's, in agentd's group
+		u := byName["runner-"+runnerNN(k)].User
+		if uid, gid, _ := strings.Cut(u, ":"); uid != itoa(20000+k) || gid != agentdUID || uids[uid] {
+			t.Errorf("runner-%s: user %q", runnerNN(k), u)
+		}
+		uids[strings.Split(u, ":")[0]] = true
 	}
 	if strings.Join(agentd.GroupAdd, ",") != gatewaydUID+","+unlockdUID {
 		t.Errorf("agentd's groups %v", agentd.GroupAdd)
 	}
-	// The socket directories, set by setup (and by their tmpfs options).
-	if !strings.Contains(strings.Join(agentd.Command, " "), "-runner-socket /run/tacy/runner/runner.sock ") ||
-		!strings.Contains(setup, "-dir /run/tacy/runner="+runnerdUID+":"+agentdUID+":0750") ||
+	// The socket directories, set by setup (and by their tmpfs options): one per runner, its uid's, agentd's group.
+	if !strings.Contains(strings.Join(agentd.Command, " "), "-runners 28 -runner-uid 20000 -runner-dir /run/tacy ") ||
+		strings.Contains(strings.Join(agentd.Command, " "), "-runner-socket") ||
 		!strings.Contains(setup, "-dir /run/tacy/agent="+agentdUID+":"+gatewaydUID+":0770") ||
 		!strings.Contains(setup, "-dir /run/tacy/vault="+vaultdUID+":"+gatewaydUID+":0750") {
-		t.Errorf("setup: %s", setup)
+		t.Errorf("agentd %v, setup: %s", agentd.Command, setup)
 	}
-	// Each socket directory is mounted only by its two containers (and setup).
-	for vol, who := range map[string]string{"agentsock": "agentd agentvm setup", "vaultsock": "agentvm setup vaultd",
-		"runnersock": "agentd runner setup", "unlockagent": "agentd setup unlockd", "unlockvault": "setup unlockd vaultd",
-		"unlockgw": "agentvm setup unlockd"} {
+	for k := range runners {
+		if !strings.Contains(setup+" ", "-dir /run/tacy/runner-"+runnerNN(k)+"="+itoa(20000+k)+":"+agentdUID+":0750 ") {
+			t.Errorf("setup makes no directory for runner-%s: %s", runnerNN(k), setup)
+		}
+	}
+	// Each socket directory is mounted only by its two containers (and setup): a runner's only by it and agentd.
+	who := map[string]string{"agentsock": "agentd agentvm setup", "vaultsock": "agentvm setup vaultd", "opssock": "agentvm setup vaultd",
+		"unlockagent": "agentd setup unlockd", "unlockvault": "setup unlockd vaultd", "unlockgw": "agentvm setup unlockd"}
+	for k := range runners {
+		who["runnersock-"+runnerNN(k)] = "agentd runner-" + runnerNN(k) + " setup"
+	}
+	names := slices.Sorted(maps.Keys(byName))
+	for vol, want := range who {
 		var got []string
-		for _, name := range []string{"agentd", "agentvm", "runner", "setup", "unlockd", "vaultd"} {
+		for _, name := range names {
 			for _, v := range byName[name].Volumes {
 				if strings.HasPrefix(v, vol+":") {
 					got = append(got, name)
 				}
 			}
 		}
-		if strings.Join(got, " ") != who {
+		if strings.Join(got, " ") != want {
 			t.Errorf("volume %s mounted by %v", vol, got)
 		}
 	}
+	if _, vols := composeDoc(t); len(vols) != len(who) {
+		t.Errorf("%d volumes, want %d", len(vols), len(who))
+	}
 }
 
-// The runner (docs/22): rootless runsc on systrap from its own image's gVisor, the pinned release and runsc named
-// (runnerd refuses others), the brain from its image with its pin, only agentd's uid allowed, container limits that
-// bound its sandboxes, an exec tmpfs for runsc's state and the brain's root, and nothing of the other processes:
-// only its socket volume, no environment.
+// The runners (docs/22, the per-task sandbox design §3): rootless runsc on systrap from their image's gVisor, the pinned release and runsc
+// named (runnerd refuses others), the brain's root from the image with its pin, one sandbox per container life (-max
+// 1 -one-life), only agentd's uid allowed, each its own uid, private IPC, container limits and CPU weight that bound
+// its one sandbox, an exec tmpfs for runsc's state, and nothing of the other processes or runners: only its own
+// socket volume, no environment, no groups. agentd's and gatewayd's CPU weights are 4 and 8 runners'.
 func TestComposeRunner(t *testing.T) {
-	r := services(t)["runner"]
-	cmd := " " + strings.Join(r.Command, " ") + " "
+	svcs := services(t)
 	brain := ""
 	for _, ln := range strings.Split(string(readCompose(t)), "\n") {
 		if f := strings.Fields(ln); len(f) == 3 && f[0] == "#" && f[1] == "brain" {
@@ -423,25 +452,39 @@ func TestComposeRunner(t *testing.T) {
 	if len(brain) != 64 {
 		t.Fatal("no brain hash in the header")
 	}
-	for _, want := range []string{" -socket /run/tacy/runner/runner.sock ", " -agent-uid " + agentdUID + " ",
-		" -gvisor " + gvisorDir + " ", " -gvisor-release " + sandbox.GVisorRelease + " ", " -runsc-sha256 " + sandbox.GVisorFiles[0][1] + " ",
-		" -brain /tacy/brain ", " -brain-sha256 " + brain + " ", " -dir /run/runner ", " -platform systrap ", " -rootless "} {
-		if !strings.Contains(cmd, want) {
-			t.Errorf("runner's command lacks %q: %s", want, cmd)
+	want := []string{"-socket", "/run/tacy/runner/runner.sock", "-agent-uid", agentdUID, "-gvisor", gvisorDir,
+		"-gvisor-release", sandbox.GVisorRelease, "-runsc-sha256", sandbox.GVisorFiles[0][1], "-brain-root", "/tacy/brain-root",
+		"-brain-sha256", brain, "-dir", "/run/runner", "-platform", "systrap", "-rootless", "-max", "1", "-one-life"}
+	for k := range runners {
+		nn, uid := runnerNN(k), itoa(20000+k)
+		r := svcs["runner-"+nn]
+		if !slices.Equal(r.Command, want) {
+			t.Errorf("runner-%s's command %v", nn, r.Command)
+		}
+		if r.MemLimit != "256m" || r.MemswapLimit != "256m" || r.PidsLimit != 128 || r.CPUShares != 1024 || r.IPC != "private" {
+			t.Errorf("runner-%s: limits %s %s %d, cpu %d, ipc %q", nn, r.MemLimit, r.MemswapLimit, r.PidsLimit, r.CPUShares, r.IPC)
+		}
+		if strings.Join(r.Tmpfs, " ") != "/run/runner:exec,size=32m,mode=0700,uid="+uid+",gid="+agentdUID+" /tmp:size=16m" {
+			t.Errorf("runner-%s: tmpfs %v", nn, r.Tmpfs)
+		}
+		if strings.Join(r.Volumes, " ") != "runnersock-"+nn+":/run/tacy/runner" || len(r.Environment) != 0 || len(r.GroupAdd) != 0 || len(r.Ports) != 0 {
+			t.Errorf("runner-%s: volumes %v env %v groups %v", nn, r.Volumes, r.Environment, r.GroupAdd)
+		}
+		if r.Image != svcs["runner-00"].Image {
+			t.Errorf("runner-%s: image %s", nn, r.Image)
+		}
+	}
+	if svcs["agentd"].CPUShares != 4096 || svcs["agentvm"].CPUShares != 8192 {
+		t.Errorf("CPU weights: agentd %d, gatewayd %d", svcs["agentd"].CPUShares, svcs["agentvm"].CPUShares)
+	}
+	for name, s := range svcs {
+		if (s.CPUShares != 0) != (name == "agentd" || name == "agentvm" || verifier.RunnerContainer(name)) || (s.IPC != "") != verifier.RunnerContainer(name) {
+			t.Errorf("%s: cpu_shares %d, ipc %q", name, s.CPUShares, s.IPC)
 		}
 	}
 	if sandbox.CheckPins(sandbox.GVisorRelease, sandbox.GVisorFiles[0][1]) != nil || sandbox.CheckPins("20250101.0", sandbox.GVisorFiles[0][1]) == nil ||
 		sandbox.CheckPins(sandbox.GVisorRelease, strings.Repeat("0", 64)) == nil {
 		t.Error("CheckPins")
-	}
-	if r.MemLimit != runnerMem || r.MemswapLimit != runnerMem || fmt.Sprint(r.PidsLimit) != runnerPids {
-		t.Errorf("limits %s %s %d", r.MemLimit, r.MemswapLimit, r.PidsLimit)
-	}
-	if strings.Join(r.Tmpfs, " ") != "/run/runner:exec,size=64m,mode=0700,uid="+runnerdUID+",gid="+agentdUID+" /tmp:size=16m" {
-		t.Errorf("tmpfs %v", r.Tmpfs)
-	}
-	if strings.Join(r.Volumes, " ") != "runnersock:/run/tacy/runner" || len(r.Environment) != 0 || len(r.GroupAdd) != 0 || len(r.Ports) != 0 {
-		t.Errorf("runner: volumes %v env %v groups %v", r.Volumes, r.Environment, r.GroupAdd)
 	}
 	// Nothing else privileged anywhere (the strict decoder above refuses unknown keys such as privileged, pid,
 	// userns_mode, devices or cgroup).
@@ -450,8 +493,56 @@ func TestComposeRunner(t *testing.T) {
 			t.Errorf("seccomp line %q", ln)
 		}
 	}
-	if n := strings.Count(string(readCompose(t)), "seccomp:unconfined"); n != 1 {
+	if n := strings.Count(string(readCompose(t)), "seccomp:unconfined"); n != runners {
 		t.Errorf("seccomp:unconfined %d times", n)
+	}
+}
+
+// compose.yaml is what the generator writes for compose.yaml's own images and binaries, offline (no build, no
+// network): a change to the generator's structure that isn't in compose.yaml fails here even with -short.
+// TestComposeCurrent (not -short) also rebuilds every binary and image, and go run ./cmd/compose --check is that.
+// A branch that changes the structure without a release build regenerates the file this way with
+// TACY_COMPOSE_RESHAPE=1 (compose.yaml, app-compose.json and app-compose.deploy.json; the images and binaries stay
+// the committed ones until the release's go run ./cmd/compose, which --check then compares against the source).
+func TestComposeShape(t *testing.T) {
+	cur, err := os.ReadFile("../../compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := pinned(); p.relayAuthKey == "" || p.kmsID == "" {
+		t.Skip("the release pins aren't set")
+	}
+	slot, err := committedSlot(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := cfd
+	defer func() { cfd = saved }()
+	// What setReleaseTunnel sets, without the binary: generateWith reads only that one is set, and its pin.
+	cfd.bin, cfd.sha, cfd.access, cfd.secret, cfd.noListen = []byte{0}, ReleaseCloudflaredSHA256, releaseAccessTeam+","+releaseAccessAUD, tunnelSlots[slot], true
+	out, err := generate(releaseOf(t, cur))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("TACY_COMPOSE_RESHAPE") == "1" {
+		ac, err := agentvm.ReleaseAppCompose([]byte(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		deploy, err := verifier.DeployAppCompose(ac)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, b := range map[string][]byte{"compose.yaml": []byte(out), AppComposeFile: ac, AppComposeDeployFile: deploy} {
+			if err := os.WriteFile("../../"+name, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Logf("wrote compose.yaml (%d bytes), %s and %s with the committed images and binaries", len(out), AppComposeFile, AppComposeDeployFile)
+		return
+	}
+	if string(cur) != out {
+		t.Fatal("compose.yaml's structure isn't the generator's: run go run ./cmd/compose (or, without a build, TACY_COMPOSE_RESHAPE=1 go test -run TestComposeShape ./cmd/compose)")
 	}
 }
 
@@ -625,6 +716,41 @@ func TestFilesLayer(t *testing.T) {
 	for _, bad := range []string{"", "/abs", "dir/", "../x", "a/../../x"} {
 		if _, err := filesLayer([]file{{path: bad, data: []byte("x")}}); err == nil {
 			t.Errorf("path %q accepted", bad)
+		}
+	}
+}
+
+// runnerd's layer (the per-task sandbox design §3): the brain is the only file of /tacy/brain-root, the directory and the binary root's
+// and mode 0555 (runnerd's -brain-root refuses anything another uid could write: sandbox.CheckBrainRoot); the other
+// directories 0755 as before. A directory of its own mode holds only its one file.
+func TestRunnerdLayerBrainRoot(t *testing.T) {
+	var with []withBin
+	for _, im := range images {
+		if im.name == "runnerd" {
+			with = im.with
+		}
+	}
+	if len(with) != 1 || with[0].bin != "brain" || "/tacy/"+with[0].path != verifier.BrainRoot+"/brain" || with[0].dirMode != 0o555 {
+		t.Fatalf("runnerd's image holds %+v", with)
+	}
+	gz, err := filesLayer([]file{{path: "runnerd", data: []byte("r")}, {path: with[0].path, data: []byte("b"), dirMode: with[0].dirMode}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modes, _, order := layerEntries(t, gz)
+	if strings.Join(order, " ") != "tacy/ tacy/brain-root/ tacy/brain-root/brain tacy/runnerd" {
+		t.Fatalf("entries %v", order)
+	}
+	if modes["tacy/"] != 0o755 || modes["tacy/brain-root/"] != 0o555 || modes["tacy/brain-root/brain"] != 0o555 || modes["tacy/runnerd"] != 0o555 {
+		t.Fatalf("modes %v", modes)
+	}
+	for name, fs := range map[string][]file{
+		"a second file in it":       {{path: "brain-root/brain", data: []byte("b"), dirMode: 0o555}, {path: "brain-root/x", data: []byte("x")}},
+		"a subdirectory in it":      {{path: "brain-root/brain", data: []byte("b"), dirMode: 0o555}, {path: "brain-root/d/x", data: []byte("x")}},
+		"its directory made before": {{path: "brain-root/a", data: []byte("a")}, {path: "brain-root/brain", data: []byte("b"), dirMode: 0o555}},
+	} {
+		if _, err := filesLayer(fs); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
 }

@@ -93,7 +93,7 @@ func (s *server) pictures(w http.ResponseWriter, r *http.Request) {
 	}
 	if rg, ok := s.agent.(*recGateway); ok { // as for a search
 		if err := rg.VerifyPictures(&req, userFrom(r.Context())); err != nil {
-			fail(w, 400, err.Error())
+			verifyFail(w, err)
 			return
 		}
 	}
@@ -226,7 +226,7 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 	// Where and who (keys v2 spaces and identities, v0.10.0): checked once, here, as for a run; a refusal writes nothing.
 	if rg, ok := s.agent.(*recGateway); ok {
 		if err := rg.VerifySearch(&req, userFrom(r.Context())); err != nil {
-			fail(w, 400, err.Error())
+			verifyFail(w, err)
 			return
 		}
 	}

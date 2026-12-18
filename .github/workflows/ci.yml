@@ -93,7 +93,9 @@ jobs:
   # scenarios, the brain-crash recovery, the safety controls and the activity records behind the runner. Then the
   # hands' sandbox runtime as root with CAP_SYS_ADMIN and delegated cgroups (not in a release yet). gVisor is the
   # pinned release (sha256 of the tarball and of each binary, the same pins as sandbox/gvisor.go, which a test
-  # compares), never "latest".
+  # compares), never "latest". One sandbox per task: runnerd's filter measured against rootless runsc
+  # (TestFilterMeasure: which of FilterToMeasure runsc runs without), then two runner containers in the per-task
+  # shape with agentd's side and the escape stand-in (runner/runsc-pertask.sh).
   sandbox-runsc:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -125,6 +127,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           for p in sandbox runner app; do CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/bin/$p.test" ./$p; done
           CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/bin/brain" ./cmd/brain
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -o "$RUNNER_TEMP/bin/runnerd" ./cmd/runnerd
       - name: the brain in gVisor, as the CVM's runner (rootless, no capabilities)
         run: |
           # dstack's kernel has no AppArmor: here Ubuntu's restriction on unprivileged user namespaces and Docker's
@@ -135,11 +138,13 @@ jobs:
               --security-opt no-new-privileges:true \
               --network none --read-only --tmpfs /tmp:exec,size=256m --memory 640m --memory-swap 640m --pids-limit 512 \
               -e TACY_RUNSC=/opt/gvisor/runsc -e TACY_BRAIN_BIN=/b/brain -e TACY_RUNSC_ROOTLESS=1 -e TACY_RUNSC_PLATFORM=systrap \
-              -e TACY_REQUIRE_RUNSC=1 -v "$RUNNER_TEMP/gvisor:/opt/gvisor:ro" -v "$RUNNER_TEMP/bin:/b:ro" -v "$PWD:/src:ro" "$@"
+              -e TACY_REQUIRE_RUNSC=1 -e TACY_FILTER_MEASURE=1 -v "$RUNNER_TEMP/gvisor:/opt/gvisor:ro" -v "$RUNNER_TEMP/bin:/b:ro" -v "$PWD:/src:ro" "$@"
           }
           runner -w /tmp alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 /b/runner.test -test.v -test.count=1
           runner -w /src/app alpine:3.22@sha256:5291449c3df73caf6ed85e649dec1b9e818b39a5d8c871e97afc13e9cd5e8fa8 \
             /b/app.test -test.v -test.count=1 -test.run 'TestParity|TestBrainCrashBehindRunner|TestSafetyBehindRunner|TestActivityBehindRunner'
+      - name: the per-task runners (two runner containers, agentd's side, the escape stand-in)
+        run: sh runner/runsc-pertask.sh "$RUNNER_TEMP/gvisor" "$RUNNER_TEMP/bin"
       - name: hands against runsc as root (systrap, then ptrace)
         run: |
           for p in systrap ptrace; do

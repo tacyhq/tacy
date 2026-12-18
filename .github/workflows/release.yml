@@ -174,7 +174,8 @@ jobs:
             jq -e --arg d "${ref#*@}" '.manifests | length == 1 and .[0].digest == $d' "dist/oci/$name/index.json" >/dev/null ||
               { echo "dist/oci/$name isn't $ref"; exit 1; }
           done
-          [ "$(grep -c '^    image: ' dist/compose.yaml)" = "$(jq '.images | length' dist/release.json)" ] || { echo "compose.yaml names other images"; exit 1; }
+          # Distinct lines: since v0.24.0 the runner containers (runner-00 ... runner-27) share runnerd's one image.
+          [ "$(grep '^    image: ' dist/compose.yaml | sort -u | wc -l | tr -d ' ')" = "$(jq '.images | length' dist/release.json)" ] || { echo "compose.yaml names other images"; exit 1; }
           # app-compose.json, the VM's exact manifest (cmd/e2e create --production and --gcp take it from the release):
           # the one release.json names, holding exactly compose.yaml.
           jq -e --arg s "$(sha256sum dist/app-compose.json | cut -d' ' -f1)" '.app_compose_sha256 == $s' dist/release.json >/dev/null ||
